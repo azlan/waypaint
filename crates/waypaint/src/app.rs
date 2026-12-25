@@ -148,8 +148,11 @@ enum Action {
     About,
     NewConfirm { w: String, h: String, bg: String },
     ResizeConfirm { w: String, h: String },
-    ConfirmSave,
-    ConfirmDiscard,
+    // Carry the pending action: by the time actions run after the
+    // frame, the (press-activated) dialog is already closed and
+    // self.dialog no longer holds it.
+    ConfirmSave(Pending),
+    ConfirmDiscard(Pending),
     ConfirmCancel,
 }
 
@@ -2113,7 +2116,7 @@ impl App {
                 }
                 !close
             }
-            Dialog::Confirm { text, .. } => {
+            Dialog::Confirm { text, pending } => {
                 let (content, mut close) = ui.dialog(win, "Unsaved Changes", 380.0, 160.0);
                 ui.text(
                     content.x + 4.0,
@@ -2131,7 +2134,7 @@ impl App {
                     "Save",
                     true,
                 ) {
-                    actions.push(Action::ConfirmSave);
+                    actions.push(Action::ConfirmSave(pending.clone()));
                     close = true;
                 }
                 if press_button(
@@ -2141,7 +2144,7 @@ impl App {
                     "Discard",
                     true,
                 ) {
-                    actions.push(Action::ConfirmDiscard);
+                    actions.push(Action::ConfirmDiscard(pending.clone()));
                     close = true;
                 }
                 if press_button(
@@ -2386,27 +2389,15 @@ impl App {
                 self.mark_canvas_dirty();
                 self.status_msg = format!("Canvas resized to {nw}×{nh}");
             }
-            Action::ConfirmSave => {
-                let pending = match &self.dialog {
-                    Some(Dialog::Confirm { pending, .. }) => Some(pending.clone()),
-                    _ => None,
-                };
+            Action::ConfirmSave(pending) => {
                 self.dialog = None;
                 if self.save_document() {
-                    if let Some(p) = pending {
-                        self.proceed_pending(p);
-                    }
+                    self.proceed_pending(pending);
                 }
             }
-            Action::ConfirmDiscard => {
-                let pending = match &self.dialog {
-                    Some(Dialog::Confirm { pending, .. }) => Some(pending.clone()),
-                    _ => None,
-                };
+            Action::ConfirmDiscard(pending) => {
                 self.dialog = None;
-                if let Some(p) = pending {
-                    self.proceed_pending(p);
-                }
+                self.proceed_pending(pending);
             }
             Action::ConfirmCancel => {
                 self.dialog = None;
@@ -3023,5 +3014,66 @@ mod tests {
         let ctx = cairo::Context::new(&surf).unwrap();
         app.draw_frame(&ctx, 800.0, 600.0);
         assert!(matches!(app.dialog, Some(Dialog::Message(_))));
+    }
+
+    fn dirty_confirm_app() -> App {
+        let mut app = test_app();
+        app.doc.push_history("Dot");
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(0, 0, [255, 0, 0, 255]);
+        app.dialog = Some(Dialog::Confirm {
+            text: "Save changes before exiting?".to_string(),
+            pending: Pending::Exit,
+        });
+        app
+    }
+
+    fn press_only(app: &mut App, x: f64, y: f64) {
+        // One press frame, no release: press-activated dialog
+        // buttons must act on this alone.
+        app.ui.on_press(x, y);
+        app.left_down = true;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+    }
+
+    // Confirm panel 380x160 centred in 800x600: content right=578,
+    // buttons at y=332 (28 tall): Save x=222, Discard x=340,
+    // Cancel x=494. Centres used below (y=346).
+
+    #[test]
+    fn confirm_discard_press_exits() {
+        // Regression: Discard closed the dialog but the pending
+        // Exit was lost (read from the already-cleared dialog), so
+        // the app stayed open.
+        let mut app = dirty_confirm_app();
+        press_only(&mut app, 395.0, 346.0);
+        assert!(app.dialog.is_none(), "dialog closed");
+        assert!(!app.running, "Discard proceeds with the pending exit");
+    }
+
+    #[test]
+    fn confirm_save_press_saves_and_exits() {
+        let path =
+            std::env::temp_dir().join(format!("waypaint-confirm-save-{}.png", std::process::id()));
+        let mut app = dirty_confirm_app();
+        app.doc.path = Some(path.clone());
+        press_only(&mut app, 277.0, 346.0);
+        assert!(!app.running, "Save proceeds with the pending exit");
+        assert!(!app.doc.dirty, "document was saved");
+        assert!(path.exists(), "saved file exists");
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn confirm_cancel_press_stays() {
+        let mut app = dirty_confirm_app();
+        press_only(&mut app, 534.0, 346.0);
+        assert!(app.running, "Cancel aborts the exit");
+        assert!(app.dialog.is_none(), "dialog closed");
+        assert!(app.doc.dirty, "changes intact");
     }
 }
