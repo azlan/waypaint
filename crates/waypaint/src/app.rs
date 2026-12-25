@@ -572,6 +572,21 @@ impl App {
         );
     }
 
+    /// 100% zoom with the image centred in the canvas viewport
+    /// (pan goes negative when the image is larger than the view).
+    fn zoom_100_centered(&mut self) {
+        self.zoom = 1.0;
+        let r = self.canvas_rect;
+        if r.w > 0.0 && r.h > 0.0 {
+            self.pan = (
+                (r.w - self.doc.w as f64) / 2.0,
+                (r.h - self.doc.h as f64) / 2.0,
+            );
+        } else {
+            self.pan = (0.0, 0.0);
+        }
+    }
+
     fn img_origin(&self) -> (f64, f64) {
         (
             self.canvas_rect.x + self.pan.0,
@@ -3051,7 +3066,10 @@ impl App {
         self.doc.crop(r);
         self.selection = None;
         self.mark_canvas_dirty();
-        self.fit_to_window();
+        // After cropping, show the result at 100% (centred), not
+        // fit-to-window: a small crop would otherwise be blown up
+        // to fill the window.
+        self.zoom_100_centered();
         self.status_msg = format!("Cropped to {}×{}", r.w, r.h);
         self.mark_dirty();
     }
@@ -3563,6 +3581,9 @@ mod tests {
         app.on_key(K_X, true, true, false, "");
         assert_eq!((app.doc.w, app.doc.h), (21, 31));
         assert_eq!(app.selection, None);
+        // After cropping: 100% zoom, centred in the 300x240 canvas.
+        assert_eq!(app.zoom, 1.0);
+        assert_eq!(app.pan, ((300.0 - 21.0) / 2.0, (240.0 - 31.0) / 2.0));
         app.on_key(K_Z, true, false, false, "");
         assert_eq!(
             (app.doc.w, app.doc.h),
