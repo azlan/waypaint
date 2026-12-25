@@ -73,6 +73,9 @@ cargo build --release -p waypaint   # needs wayland-client, cairo,
                                     # xkbcommon, freetype at runtime
 cargo test  -p waypaint-core -p waygui -p waypaint
 cargo run   -p waypaint -- photo.png
+# Randomized GUI soak (inside the Fedora VM, headless sway):
+#   scp target/release/waypaint scripts/gui-soak.py fedora-vm:~/tmp/wp-test/
+#   ssh fedora-vm "WP_BIN=~/tmp/wp-test/waypaint python3 ~/tmp/wp-test/gui-soak.py 250"
 ```
 
 System deps (Fedora): `wayland-devel cairo-devel libxkbcommon-devel
