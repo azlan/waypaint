@@ -215,6 +215,65 @@ fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
     surf
 }
 
+/// Button that fires on mouse-down (like menu items), for modal
+/// dialogs: release-activated buttons make OK/Cancel feel laggy
+/// (the box only closes after press+release+frame). Draws the
+/// standard button face; `enabled` mirrors `Ui::button`'s shape.
+fn press_button(ui: &mut Ui, id: &str, r: Rect, label: &str, _enabled: bool) -> bool {
+    let hit = ui.pressed(id, r);
+    let bg = if ui.hovered(r) {
+        ui.st.palette.button_hover
+    } else {
+        ui.st.palette.button
+    };
+    ui.fill_rrect(r, 4.0, bg);
+    ui.stroke_rrect(r, 4.0, ui.st.palette.border, 1.0);
+    let tw = ui.measure(label, FontKind::Sans, 13.0);
+    ui.text(
+        r.x + (r.w - tw) / 2.0,
+        ui.line_top(r, 13.0),
+        label,
+        FontKind::Sans,
+        13.0,
+        ui.st.palette.text,
+    );
+    hit
+}
+
+/// Word-wrap `text` to lines of at most `max` chars (per paragraph,
+/// split on '\n'); over-long words are hard-split on a char
+/// boundary. For dialog message text (error paths can be long).
+fn wrap_lines(text: &str, max: usize) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for para in text.split('\n') {
+        let mut line = String::new();
+        for word in para.split_whitespace() {
+            if line.is_empty() {
+                line = word.to_string();
+            } else if line.len() + 1 + word.len() <= max {
+                line.push(' ');
+                line.push_str(word);
+            } else {
+                out.push(std::mem::take(&mut line));
+                line = word.to_string();
+            }
+            while line.len() > max {
+                let mut cut = max;
+                while cut > 0 && !line.is_char_boundary(cut) {
+                    cut -= 1;
+                }
+                out.push(line[..cut].to_string());
+                line = line[cut..].to_string();
+            }
+        }
+        out.push(line);
+    }
+    if out.is_empty() {
+        out.push(String::new());
+    }
+    out
+}
+
 fn panel_header(ui: &Ui, rect: Rect, text: &str) {
     ui.fill(
         Rect::new(rect.x, rect.y, rect.w, 24.0),
@@ -1891,7 +1950,8 @@ impl App {
                 if matches!(ow, FieldOutcome::Cancelled) || matches!(oh, FieldOutcome::Cancelled) {
                     close = true;
                 }
-                if ui.button(
+                if press_button(
+                    ui,
                     "dlg-cancel",
                     Rect::new(content.right() - 172.0, y, 80.0, 28.0),
                     "Cancel",
@@ -1900,7 +1960,8 @@ impl App {
                     close = true;
                 }
                 if submit
-                    || ui.button(
+                    || press_button(
+                        ui,
                         "dlg-ok",
                         Rect::new(content.right() - 84.0, y, 80.0, 28.0),
                         "Create",
@@ -1967,7 +2028,8 @@ impl App {
                 let mut close = x_clicked
                     || matches!(ow, FieldOutcome::Cancelled)
                     || matches!(oh, FieldOutcome::Cancelled);
-                if ui.button(
+                if press_button(
+                    ui,
                     "dlg-cancel",
                     Rect::new(content.right() - 172.0, y, 80.0, 28.0),
                     "Cancel",
@@ -1977,7 +2039,8 @@ impl App {
                 }
                 if matches!(ow, FieldOutcome::Submitted)
                     || matches!(oh, FieldOutcome::Submitted)
-                    || ui.button(
+                    || press_button(
+                        ui,
                         "dlg-ok",
                         Rect::new(content.right() - 84.0, y, 80.0, 28.0),
                         "Resize",
@@ -1993,7 +2056,7 @@ impl App {
                 !close
             }
             Dialog::About => {
-                let (content, mut close) = ui.dialog(win, "About Waypaint", 380.0, 190.0);
+                let (content, mut close) = ui.dialog(win, "About Waypaint", 380.0, 238.0);
                 let lines = [
                     "Waypaint 0.1.0",
                     "A minimal Paint.NET-style raster editor",
@@ -2007,14 +2070,15 @@ impl App {
                 for (i, line) in lines.iter().enumerate() {
                     ui.text(
                         content.x + 4.0,
-                        content.y + 4.0 + i as f64 * 18.0,
+                        content.y + 4.0 + i as f64 * 17.0,
                         line,
                         FontKind::Sans,
                         13.0,
                         ui.st.palette.text,
                     );
                 }
-                if ui.button(
+                if press_button(
+                    ui,
                     "dlg-ok",
                     Rect::new(content.right() - 84.0, content.bottom() - 36.0, 80.0, 28.0),
                     "OK",
@@ -2025,16 +2089,21 @@ impl App {
                 !close
             }
             Dialog::Message(text) => {
-                let (content, mut close) = ui.dialog(win, "Waypaint", 380.0, 150.0);
-                ui.text(
-                    content.x + 4.0,
-                    content.y + 8.0,
-                    text,
-                    FontKind::Sans,
-                    13.0,
-                    ui.st.palette.text,
-                );
-                if ui.button(
+                let lines = wrap_lines(text, 52);
+                let dh = (lines.len() as f64 * 18.0 + 104.0).max(150.0);
+                let (content, mut close) = ui.dialog(win, "Waypaint", 380.0, dh);
+                for (i, line) in lines.iter().enumerate() {
+                    ui.text(
+                        content.x + 4.0,
+                        content.y + 6.0 + i as f64 * 18.0,
+                        line,
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                }
+                if press_button(
+                    ui,
                     "dlg-ok",
                     Rect::new(content.right() - 84.0, content.bottom() - 36.0, 80.0, 28.0),
                     "OK",
@@ -2055,7 +2124,8 @@ impl App {
                     ui.st.palette.text,
                 );
                 let by = content.bottom() - 36.0;
-                if ui.button(
+                if press_button(
+                    ui,
                     "cf-save",
                     Rect::new(content.x, by, 110.0, 28.0),
                     "Save",
@@ -2064,7 +2134,8 @@ impl App {
                     actions.push(Action::ConfirmSave);
                     close = true;
                 }
-                if ui.button(
+                if press_button(
+                    ui,
                     "cf-discard",
                     Rect::new(content.x + 118.0, by, 110.0, 28.0),
                     "Discard",
@@ -2073,7 +2144,8 @@ impl App {
                     actions.push(Action::ConfirmDiscard);
                     close = true;
                 }
-                if ui.button(
+                if press_button(
+                    ui,
                     "cf-cancel",
                     Rect::new(content.right() - 84.0, by, 80.0, 28.0),
                     "Cancel",
@@ -2908,5 +2980,48 @@ mod tests {
             matches!(app.dialog, Some(Dialog::Confirm { .. })),
             "dirty quit asks first"
         );
+    }
+
+    #[test]
+    fn about_ok_closes_on_press_without_release_frame() {
+        // Regression: dialog buttons fired on release, so OK felt
+        // laggy (press + release + frame before the box closed).
+        // They are press-activated now: a single press frame must
+        // already close the dialog.
+        let mut app = test_app();
+        app.dialog = Some(Dialog::About);
+        // OK button centre for an 800x600 window: panel 380x238
+        // centred at (210,181); content right=578, bottom=407;
+        // button (494,371,80,28) -> centre (534,385).
+        app.ui.on_press(534.0, 385.0);
+        app.left_down = true;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(
+            app.dialog.is_none(),
+            "About dialog closes on the press frame itself"
+        );
+    }
+
+    #[test]
+    fn message_dialog_wraps_long_text() {
+        let lines = wrap_lines(
+            "Cannot open image:\n/home/yuzer/some/really/long/path/to/the/file.png: No such file or directory",
+            52,
+        );
+        assert!(lines.len() >= 3, "long path wraps: {lines:?}");
+        assert!(lines.iter().all(|l| l.chars().count() <= 52), "{lines:?}");
+        assert!(lines[0].starts_with("Cannot open"), "{lines:?}");
+
+        // Drawing it (no press) keeps it open and must not panic.
+        let mut app = test_app();
+        app.dialog = Some(Dialog::Message(
+            "Cannot open image:\n/home/yuzer/some/really/long/path/to/the/file.png: No such file or directory".to_string(),
+        ));
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(matches!(app.dialog, Some(Dialog::Message(_))));
     }
 }
