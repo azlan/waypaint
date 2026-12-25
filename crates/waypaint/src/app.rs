@@ -3530,6 +3530,11 @@ impl App {
                 self.doc.paste_at(raster, ox, oy, "Pasted Layer");
                 self.selection = None;
                 self.mark_canvas_dirty();
+                if expand {
+                    // Show the expanded paste at device-pixel
+                    // 100%, centred (like post-crop zoom).
+                    self.zoom_100_centered();
+                }
                 self.status_msg = if expand {
                     format!(
                         "Pasted {tw}×{th} layer, canvas expanded to {}×{}",
@@ -4453,11 +4458,20 @@ mod tests {
     #[test]
     fn expand_paste_prompt_expand_expands_canvas() {
         let mut app = overflow_paste_app();
+        app.scale = 2; // 200% display: device-pixel 100% = zoom 0.5
         press_only(&mut app, 262.0, 355.0);
         assert_eq!((app.doc.w, app.doc.h), (14, 10));
         assert_eq!(app.doc.layers.len(), 2);
         assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 2));
         assert!(app.dialog.is_none());
+        // View jumps to device-pixel 100%, centred in the
+        // 444x480 canvas viewport of the 800x600 test window.
+        assert_eq!(app.zoom, 0.5);
+        assert_eq!(app.zoom_percent(), 100);
+        assert_eq!(
+            app.pan,
+            ((444.0 - 14.0 * 0.5) / 2.0, (480.0 - 10.0 * 0.5) / 2.0)
+        );
     }
 
     #[test]
@@ -4468,6 +4482,7 @@ mod tests {
         assert_eq!(app.doc.layers.len(), 2);
         assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (-2, 2));
         assert!(app.dialog.is_none());
+        assert_eq!(app.zoom, 1.0, "Paste Anyway leaves the view alone");
     }
 
     #[test]
