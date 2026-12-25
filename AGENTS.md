@@ -66,11 +66,20 @@ release. Shapes/select preview in the frontend, commit at release.
   drags paint cached below+active surfaces directly (offset
   commits on release; opacity-scaled preview). Widgets that fire
   during a frame set `UiState::changed` on a one-follow-up
-  repaint. History snapshots are byte-capped (256MB total) in
-  core -- a count-only cap retained >2GB on 4K multi-layer docs;
-  once trimmed the history base is labelled as such. Benches:
-  `bench_4k_stroke`, `bench_4k_move`, `bench_4k_ui_and_ops`
-  (ignored tests).
+  repaint. History snapshots are byte-capped (256MB extra retained
+  pixels) in core and use copy-on-write pixel buffers (`Pixels` =
+  `Arc<Vec<u8>>`): snapshots share unchanged layers with the live
+  doc and each other, bytes are copied lazily only when a shared
+  layer is mutated (one edited layer per stroke, not every layer);
+  accounting counts unique history-only buffers. Once trimmed the
+  history base is labelled as such. Visibility and focused opacity
+  edits are undoable (opacity coalesced to one step per editing
+  session). Flood fill is scanline/span based (4K fill ~31ms).
+  Selection copy composites only the selected rect
+  (`Document::composite_region`). Per-frame UI allocations are cut
+  (cached menus/title/status/option/id tables; history labels are
+  borrowed `&str` accessors). Benches: `bench_4k_stroke`,
+  `bench_4k_move`, `bench_4k_ui_and_ops` (ignored tests).
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 

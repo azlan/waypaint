@@ -182,6 +182,18 @@ pub struct App {
     pub hex_str: String,
     pub rgba_strs: [String; 4],
     pub opacity_str: String,
+    /// Active layer whose focused opacity edit already pushed a
+    /// history snapshot (one undo step per edit session).
+    pub opacity_edit_layer: Option<usize>,
+    /// Reused per-frame label buffers (avoid allocations every frame).
+    pub zoom_label: String,
+    pub status_mid: String,
+    pub status_right: String,
+    pub title_buf: String,
+    /// Cached menu definitions (rebuilt only when enabled/check state
+    /// changes) and the key they were built for.
+    pub menus_cache: Option<Vec<waygui::MenuDef>>,
+    pub menus_key: Option<u32>,
     pub zoom: f64,
     /// Image origin offset from the canvas-rect origin, in screen px.
     pub pan: (f64, f64),
@@ -303,6 +315,13 @@ impl App {
             hex_str: "#000000".to_string(),
             rgba_strs: ["0".into(), "0".into(), "0".into(), "255".into()],
             opacity_str: "100".to_string(),
+            opacity_edit_layer: None,
+            zoom_label: String::new(),
+            status_mid: String::new(),
+            status_right: String::new(),
+            title_buf: String::new(),
+            menus_cache: None,
+            menus_key: None,
             zoom: 1.0,
             pan: (0.0, 0.0),
             canvas_rect: Rect::default(),

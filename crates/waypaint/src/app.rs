@@ -7,7 +7,9 @@
 //! windows right, status bar bottom. One document (no image tabs),
 //! layers and unlimited-feeling history included, no effects/text.
 
+use std::fmt::Write as _;
 use std::path::PathBuf;
+use std::sync::OnceLock;
 
 use waygui::{
     FieldOutcome, FontKind, MenuDef, MenuHit, MenuItem, Rect, Ui, UiState, PALETTE_DARK,
@@ -72,6 +74,22 @@ impl Tool {
             Tool::Ellipse => "Drag to draw an ellipse (fill = tool bar setting).",
             Tool::Zoom => "Click to zoom in; right-click to zoom out. Ctrl+wheel zooms too.",
             Tool::MoveLayer => "Drag to move the active layer's pixels.",
+        }
+    }
+    /// Stable widget ids for the Tools panel (no per-frame format!).
+    pub fn id(self) -> &'static str {
+        match self {
+            Tool::Select => "tool-select",
+            Tool::Brush => "tool-brush",
+            Tool::Pencil => "tool-pencil",
+            Tool::Eraser => "tool-eraser",
+            Tool::Fill => "tool-fill",
+            Tool::Picker => "tool-picker",
+            Tool::Line => "tool-line",
+            Tool::Rectangle => "tool-rectangle",
+            Tool::Ellipse => "tool-ellipse",
+            Tool::Zoom => "tool-zoom",
+            Tool::MoveLayer => "tool-move-layer",
         }
     }
     pub const ALL: [Tool; 11] = [
@@ -748,6 +766,30 @@ const BRUSH_SIZES: [&str; 12] = [
     "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64",
 ];
 
+const RGBA_IDS: [&str; 4] = ["rgba-0", "rgba-1", "rgba-2", "rgba-3"];
+const LAYER_BTN_IDS: [&str; 4] = ["layer-btn-0", "layer-btn-1", "layer-btn-2", "layer-btn-3"];
+
+fn brush_size_opts() -> &'static [String] {
+    static OPTS: OnceLock<Vec<String>> = OnceLock::new();
+    OPTS.get_or_init(|| BRUSH_SIZES.iter().map(|s| s.to_string()).collect())
+}
+
+fn shape_opts() -> &'static [String] {
+    static OPTS: OnceLock<Vec<String>> = OnceLock::new();
+    OPTS.get_or_init(|| {
+        vec![
+            "Outline".to_string(),
+            "Filled".to_string(),
+            "Outline + Fill".to_string(),
+        ]
+    })
+}
+
+fn palette_ids() -> &'static [String] {
+    static IDS: OnceLock<Vec<String>> = OnceLock::new();
+    IDS.get_or_init(|| (0..PALETTE.len()).map(|i| format!("pal-{i}")).collect())
+}
+
 const PALETTE: [Color; 32] = [
     [0, 0, 0, 255],
     [64, 64, 64, 255],
@@ -907,19 +949,23 @@ impl App {
         }
     }
 
-    fn window_title(&self) -> String {
-        let name = self
+    fn write_window_title(&self, out: &mut String) {
+        out.clear();
+        if self.doc.dirty {
+            out.push('*');
+        }
+        if let Some(name) = self
             .doc
             .path
             .as_ref()
             .and_then(|p| p.file_name())
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "untitled".to_string());
-        if self.doc.dirty {
-            format!("*{name} - Waypaint")
+            .map(|n| n.to_string_lossy())
+        {
+            out.push_str(&name);
         } else {
-            format!("{name} - Waypaint")
+            out.push_str("untitled");
         }
+        out.push_str(" - Waypaint");
     }
 
     fn ensure_surfaces(&mut self) {
@@ -1097,8 +1143,29 @@ impl App {
 
     // ---- frame ----
 
+    fn compute_menus_key(&self) -> u32 {
+        let sel = self
+            .selection
+            .is_some_and(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+        (self.doc.can_undo() as u32)
+            | (self.doc.can_redo() as u32) << 1
+            | (sel as u32) << 2
+            | ((self.doc.layers.len() > 1) as u32) << 3
+            | ((self.doc.active > 0) as u32) << 4
+            | (self.dark_theme as u32) << 5
+    }
+
     pub fn draw_frame(&mut self, ctx: &cairo::Context, w: f64, h: f64) {
-        let menus = self.build_menus();
+        let mut title = std::mem::take(&mut self.title_buf);
+        self.write_window_title(&mut title);
+        let menu_key = self.compute_menus_key();
+        let menus = match (self.menus_key, self.menus_cache.take()) {
+            (Some(k), Some(m)) if k == menu_key => m,
+            _ => {
+                self.menus_key = Some(menu_key);
+                self.build_menus()
+            }
+        };
         let mut ui_state = std::mem::take(&mut self.ui);
         ui_state.palette = if self.dark_theme {
             PALETTE_DARK
@@ -1120,7 +1187,7 @@ impl App {
                 self.csd_active = self.decoration_manager.is_none();
             }
             let title_h = if self.csd_active {
-                self.draw_titlebar(&mut ui, w, h)
+                self.draw_titlebar(&mut ui, w, h, &title)
             } else {
                 0.0
             };
@@ -1175,6 +1242,7 @@ impl App {
             ui.end_frame();
             ui_changed = ui.st.changed;
         }
+        self.menus_cache = Some(menus);
         self.ui = ui_state;
         self.dialog = if dialog_closed { None } else { dialog_taken };
 
@@ -1194,8 +1262,9 @@ impl App {
             }
         }
 
-        let title = self.window_title();
+        self.write_window_title(&mut title);
         self.set_title(&title);
+        self.title_buf = title;
 
         for a in actions {
             self.do_action(a);
@@ -1299,13 +1368,12 @@ impl App {
             ui.st.palette.text_dim,
         );
         x += tw + 4.0;
-        let sizes: Vec<String> = BRUSH_SIZES.iter().map(|s| s.to_string()).collect();
         let mut tmp = std::mem::take(&mut self.brush_str);
         let out = ui.combo_edit(
             "brush-size",
             Rect::new(x, by + 2.0, 62.0, 24.0),
             &mut tmp,
-            &sizes,
+            brush_size_opts(),
         );
         self.brush_str = tmp;
         if matches!(out, FieldOutcome::Changed) {
@@ -1334,11 +1402,7 @@ impl App {
             "shape-mode",
             Rect::new(x, by + 2.0, 110.0, 24.0),
             cur,
-            &[
-                "Outline".to_string(),
-                "Filled".to_string(),
-                "Outline + Fill".to_string(),
-            ],
+            shape_opts(),
         );
         x += 118.0;
         // Zoom controls, right-aligned.
@@ -1347,10 +1411,13 @@ impl App {
         if ui.tool_button("tb-zout", Rect::new(zx, by, 34.0, bh), "-", true) {
             actions.push(Action::ZoomOut);
         }
+        self.zoom_label.clear();
+        let zp = self.zoom_percent();
+        let _ = write!(&mut self.zoom_label, "{zp}%");
         if ui.tool_button(
             "tb-zpct",
             Rect::new(zx + 38.0, by, zw, bh),
-            &format!("{}%", self.zoom_percent()),
+            &self.zoom_label,
             true,
         ) {
             actions.push(Action::Zoom100);
@@ -1405,7 +1472,7 @@ impl App {
                 12.0,
                 fg,
             );
-            if ui.pressed(&format!("tool-{}", tool.label()), r) {
+            if ui.pressed(tool.id(), r) {
                 self.set_tool(*tool);
             }
         }
@@ -1551,15 +1618,23 @@ impl App {
 
         // Hex + RGBA fields for the targeted colour.
         let cur = self.active_color();
-        let focus = ui.st.focus.clone();
-        if focus.as_deref() != Some("hex") {
-            self.hex_str = format!("#{:02X}{:02X}{:02X}", cur[0], cur[1], cur[2]);
+        let focus_hex = ui.st.focus.as_deref() == Some("hex");
+        let focus_rgba: [bool; 4] =
+            std::array::from_fn(|i| ui.st.focus.as_deref() == Some(RGBA_IDS[i]));
+        if !focus_hex {
+            self.hex_str.clear();
+            let _ = write!(
+                &mut self.hex_str,
+                "#{:02X}{:02X}{:02X}",
+                cur[0], cur[1], cur[2]
+            );
         }
         let names = ["R", "G", "B", "A"];
         let mut fx = x;
         for i in 0..4 {
-            if focus.as_deref() != Some(&format!("rgba-{i}")) {
-                self.rgba_strs[i] = cur[i].to_string();
+            if !focus_rgba[i] {
+                self.rgba_strs[i].clear();
+                let _ = write!(&mut self.rgba_strs[i], "{}", cur[i]);
             }
             ui.text(
                 fx,
@@ -1569,10 +1644,10 @@ impl App {
                 10.0,
                 ui.st.palette.text_dim,
             );
-            let id = format!("rgba-{i}");
+            let id = RGBA_IDS[i];
             let mut tmp = std::mem::take(&mut self.rgba_strs[i]);
             let out = ui.text_field(
-                &id,
+                id,
                 Rect::new(fx, rect.y + 124.0, 34.0, 22.0),
                 &mut tmp,
                 true,
@@ -1637,7 +1712,7 @@ impl App {
                 ),
             );
             ui.stroke_rrect(cell, 2.0, ui.st.palette.border, 1.0);
-            if ui.pressed(&format!("pal-{i}"), cell) {
+            if ui.pressed(&palette_ids()[i], cell) {
                 self.set_active_color(*c);
                 self.sync_color_fields();
             }
@@ -1651,11 +1726,43 @@ impl App {
         let _ = ui.ctx.restore();
     }
 
+    /// Toggle/change a layer's visibility with an undo snapshot.
+    fn set_layer_visibility(&mut self, idx: usize, visible: bool) {
+        if idx >= self.doc.layers.len() || self.doc.layers[idx].visible == visible {
+            return;
+        }
+        self.doc.push_history("Toggle Layer Visibility");
+        self.doc.layers[idx].visible = visible;
+        self.mark_composite_dirty();
+        self.mark_dirty();
+    }
+
+    /// Set the active layer's opacity. The first change in a focused
+    /// editing session pushes one history snapshot; further keystrokes
+    /// coalesce into that same undo step.
+    fn set_layer_opacity(&mut self, opacity: f64) {
+        let active = self.doc.active.min(self.doc.layers.len() - 1);
+        let new_op = opacity.clamp(0.0, 1.0);
+        let old_op = self.doc.layers[active].opacity;
+        if (new_op - old_op).abs() <= f64::EPSILON {
+            return;
+        }
+        if self.opacity_edit_layer != Some(active) {
+            self.doc.push_history("Layer Opacity");
+            self.opacity_edit_layer = Some(active);
+        }
+        self.doc.layers[active].opacity = new_op;
+        self.mark_composite_dirty();
+        self.mark_dirty();
+    }
+
     fn sync_color_fields(&mut self) {
         let c = self.active_color();
-        self.hex_str = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        self.hex_str.clear();
+        let _ = write!(&mut self.hex_str, "#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
         for i in 0..4 {
-            self.rgba_strs[i] = c[i].to_string();
+            self.rgba_strs[i].clear();
+            let _ = write!(&mut self.rgba_strs[i], "{}", c[i]);
         }
     }
 
@@ -1672,7 +1779,7 @@ impl App {
                 _ => true,
             };
             if ui.tool_button(
-                &format!("layer-btn-{i}"),
+                LAYER_BTN_IDS[i],
                 Rect::new(bx, by, 54.0, bh),
                 label,
                 enabled,
@@ -1722,9 +1829,7 @@ impl App {
         let _ = ui.ctx.save();
         ui.ctx.rectangle(list.x, list.y, list.w, list.h);
         let _ = ui.ctx.clip();
-        let order: Vec<usize> = (0..self.doc.layers.len()).rev().collect();
-        for (disp, idx) in order.iter().enumerate() {
-            let idx = *idx;
+        for (disp, idx) in (0..self.doc.layers.len()).rev().enumerate() {
             let ry = list.y + disp as f64 * row_h - self.layers_scroll;
             if ry + row_h < list.y || ry > list.bottom() {
                 continue;
@@ -1786,12 +1891,11 @@ impl App {
             }
             ui.stroke_rrect(thumb, 2.0, ui.st.palette.border, 1.0);
             // Name (top layer first).
-            let name = self.doc.layers[idx].name.clone();
             let vis = self.doc.layers[idx].visible;
             ui.text(
                 thumb.right() + 6.0,
                 ui.line_top(row, 12.0),
-                &name,
+                &self.doc.layers[idx].name,
                 FontKind::Sans,
                 12.0,
                 if is_active {
@@ -1804,11 +1908,7 @@ impl App {
             let vis_rect = Rect::new(row.right() - 52.0, row.y + 4.0, 48.0, row.h - 8.0);
             let mut v = vis;
             if ui.checkbox(&format!("layer-vis-{idx}"), vis_rect, "Vis", &mut v) {
-                self.doc.layers[idx].visible = v;
-                // Visibility affects the flattened save output.
-                self.doc.dirty = true;
-                self.mark_composite_dirty();
-                self.mark_dirty();
+                self.set_layer_visibility(idx, v);
             }
             let click_rect = Rect::new(row.x, row.y, row.w - 56.0, row.h);
             if ui.pressed(&format!("layer-row-{idx}"), click_rect) {
@@ -1827,11 +1927,14 @@ impl App {
             12.0,
             ui.st.palette.text_dim,
         );
-        if ui.st.focus.as_deref() != Some("layer-opacity") {
+        let opacity_focused = ui.st.focus.as_deref() == Some("layer-opacity");
+        if !opacity_focused {
+            self.opacity_edit_layer = None;
             let pct = (self.doc.active_layer().opacity * 100.0).round() as i32;
-            self.opacity_str = pct.to_string();
+            self.opacity_str.clear();
+            let _ = write!(&mut self.opacity_str, "{pct}");
         }
-        let mut tmp = self.opacity_str.clone();
+        let mut tmp = std::mem::take(&mut self.opacity_str);
         let out = ui.text_field(
             "layer-opacity",
             Rect::new(rect.x + 64.0, oy + 2.0, 52.0, 22.0),
@@ -1839,14 +1942,11 @@ impl App {
             true,
         );
         if matches!(out, FieldOutcome::Changed) {
-            self.opacity_str = tmp.clone();
             if let Ok(p) = tmp.trim().parse::<f64>() {
-                self.doc.active_layer_mut().opacity = (p / 100.0).clamp(0.0, 1.0);
-                self.doc.dirty = true;
-                self.mark_composite_dirty();
-                self.mark_dirty();
+                self.set_layer_opacity(p / 100.0);
             }
         }
+        self.opacity_str = tmp;
         ui.text(
             rect.x + 120.0,
             ui.line_top(Rect::new(rect.x + 120.0, oy, 16.0, 24.0), 12.0),
@@ -1859,19 +1959,6 @@ impl App {
 
     fn draw_history_panel(&mut self, ui: &mut Ui, rect: Rect) {
         panel_header(ui, rect, "History");
-        let (labels, current) = self.doc.history_entries();
-        if self.history_seen != current as i32 {
-            self.history_seen = current as i32;
-            // Keep the current entry visible.
-            let row_h = 19.0;
-            let list_h = (rect.h - 30.0).max(0.0);
-            let cur_y = current as f64 * row_h;
-            if cur_y + row_h > self.history_scroll + list_h {
-                self.history_scroll = cur_y + row_h - list_h;
-            } else if cur_y < self.history_scroll {
-                self.history_scroll = cur_y;
-            }
-        }
         let list = Rect::new(
             rect.x + 4.0,
             rect.y + 28.0,
@@ -1880,99 +1967,125 @@ impl App {
         );
         let row_h = 19.0;
         ui.register_scroll("history", list);
-        let max_scroll = (labels.len() as f64 * row_h - list.h).max(0.0);
+        let total = self.doc.history_len();
+        let current = self.doc.history_current();
+        if self.history_seen != current as i32 {
+            self.history_seen = current as i32;
+            // Keep the current entry visible.
+            let list_h = (rect.h - 30.0).max(0.0);
+            let cur_y = current as f64 * row_h;
+            if cur_y + row_h > self.history_scroll + list_h {
+                self.history_scroll = cur_y + row_h - list_h;
+            } else if cur_y < self.history_scroll {
+                self.history_scroll = cur_y;
+            }
+        }
+        let max_scroll = (total as f64 * row_h - list.h).max(0.0);
         if ui.hovered(list) && ui.st.wheel != 0 {
             self.history_scroll =
                 (self.history_scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
         }
         self.history_scroll = self.history_scroll.clamp(0.0, max_scroll);
-        let _ = ui.ctx.save();
-        ui.ctx.rectangle(list.x, list.y, list.w, list.h);
-        let _ = ui.ctx.clip();
-        for (i, label) in labels.iter().enumerate() {
-            let ry = list.y + i as f64 * row_h - self.history_scroll;
-            if ry + row_h < list.y || ry > list.bottom() {
-                continue;
+        let mut clicked: Option<(usize, String)> = None;
+        {
+            let _ = ui.ctx.save();
+            ui.ctx.rectangle(list.x, list.y, list.w, list.h);
+            let _ = ui.ctx.clip();
+            for i in 0..total {
+                let ry = list.y + i as f64 * row_h - self.history_scroll;
+                if ry + row_h < list.y || ry > list.bottom() {
+                    continue;
+                }
+                let Some(label) = self.doc.history_label(i) else {
+                    continue;
+                };
+                let row = Rect::new(list.x, ry, list.w, row_h - 2.0);
+                if i == current {
+                    ui.fill_rrect(row, 3.0, ui.st.palette.sel_bg);
+                } else if ui.hovered(row) {
+                    ui.fill_rrect(row, 3.0, ui.st.palette.button_hover);
+                }
+                let fg = if i == current {
+                    ui.st.palette.on_accent
+                } else {
+                    ui.st.palette.text
+                };
+                ui.text(
+                    list.x + 8.0,
+                    ui.line_top(row, 12.0),
+                    label,
+                    FontKind::Sans,
+                    12.0,
+                    fg,
+                );
+                if ui.pressed(&format!("hist-{i}"), row) {
+                    clicked = Some((i, label.to_string()));
+                }
             }
-            let row = Rect::new(list.x, ry, list.w, row_h - 2.0);
-            if i == current {
-                ui.fill_rrect(row, 3.0, ui.st.palette.sel_bg);
-            } else if ui.hovered(row) {
-                ui.fill_rrect(row, 3.0, ui.st.palette.button_hover);
-            }
-            let fg = if i == current {
-                ui.st.palette.on_accent
-            } else {
-                ui.st.palette.text
-            };
-            ui.text(
-                list.x + 8.0,
-                ui.line_top(row, 12.0),
-                label,
-                FontKind::Sans,
-                12.0,
-                fg,
-            );
-            if ui.pressed(&format!("hist-{i}"), row) {
-                self.doc.goto_history(i);
-                self.history_seen = i as i32;
-                self.selection = self
-                    .selection
-                    .filter(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
-                self.mark_canvas_dirty();
-                self.status_msg = format!("History: {label}");
-            }
+            let _ = ui.ctx.restore();
         }
-        let _ = ui.ctx.restore();
+        if let Some((i, label)) = clicked {
+            self.doc.goto_history(i);
+            self.history_seen = i as i32;
+            self.selection = self
+                .selection
+                .filter(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+            self.mark_canvas_dirty();
+            self.status_msg = format!("History: {label}");
+        }
     }
 
     fn draw_status_bar(&mut self, ui: &mut Ui, rect: Rect, _title_h: f64) {
         ui.fill(rect, ui.st.palette.panel);
         ui.hline(rect.x, rect.right(), rect.y + 0.5, ui.st.palette.border);
-        let left = if !self.status_msg.is_empty() {
-            self.status_msg.clone()
+        let left: &str = if !self.status_msg.is_empty() {
+            &self.status_msg
         } else {
-            self.tool.hint().to_string()
+            self.tool.hint()
         };
         ui.text(
             rect.x + 8.0,
             ui.line_top(rect, 12.0),
-            &left,
+            left,
             FontKind::Sans,
             12.0,
             ui.st.palette.text_dim,
         );
-        let mid = match self.selection {
-            Some(s) => format!("Selection: {}×{} @ {},{}", s.w, s.h, s.x, s.y),
-            None => format!("{}×{}", self.doc.w, self.doc.h),
-        };
-        let mw = ui.measure(&mid, FontKind::Sans, 12.0);
+        self.status_mid.clear();
+        match self.selection {
+            Some(s) => {
+                let _ = write!(
+                    &mut self.status_mid,
+                    "Selection: {}×{} @ {},{}",
+                    s.w, s.h, s.x, s.y
+                );
+            }
+            None => {
+                let _ = write!(&mut self.status_mid, "{}×{}", self.doc.w, self.doc.h);
+            }
+        }
+        let mw = ui.measure(&self.status_mid, FontKind::Sans, 12.0);
         ui.text(
             rect.x + (rect.w - mw) / 2.0,
             ui.line_top(rect, 12.0),
-            &mid,
+            &self.status_mid,
             FontKind::Sans,
             12.0,
             ui.st.palette.text_dim,
         );
         let (px, py) = ui.st.pointer;
         let (ix, iy) = self.screen_to_img(px, py);
-        let pos = if self.canvas_rect.contains(px, py) {
-            format!("({ix}, {iy})")
-        } else {
-            String::new()
-        };
-        let right = format!(
-            "{pos}  {}×{}  {}%",
-            self.doc.w,
-            self.doc.h,
-            self.zoom_percent()
-        );
-        let rw = ui.measure(&right, FontKind::Sans, 12.0);
+        self.status_right.clear();
+        if self.canvas_rect.contains(px, py) {
+            let _ = write!(&mut self.status_right, "({ix}, {iy})  ");
+        }
+        let (dw, dh, zp) = (self.doc.w, self.doc.h, self.zoom_percent());
+        let _ = write!(&mut self.status_right, "{dw}×{dh}  {zp}%");
+        let rw = ui.measure(&self.status_right, FontKind::Sans, 12.0);
         ui.text(
             rect.right() - rw - 10.0,
             ui.line_top(rect, 12.0),
-            &right,
+            &self.status_right,
             FontKind::Sans,
             12.0,
             ui.st.palette.text_dim,
@@ -2575,7 +2688,7 @@ impl App {
         let _ = ctx.restore();
     }
 
-    fn draw_titlebar(&mut self, ui: &mut Ui, w: f64, h: f64) -> f64 {
+    fn draw_titlebar(&mut self, ui: &mut Ui, w: f64, h: f64, title: &str) -> f64 {
         let r = Rect::new(0.0, 0.0, w, TITLE_H);
         ui.fill(r, ui.st.palette.window);
         ui.hline(0.0, w, r.bottom() - 0.5, ui.st.palette.border);
@@ -2637,12 +2750,11 @@ impl App {
                 }
             }
         }
-        let title = self.window_title();
-        let tw = ui.measure(&title, FontKind::Sans, 13.0);
+        let tw = ui.measure(title, FontKind::Sans, 13.0);
         ui.text(
             ((w - tw) / 2.0).max(8.0),
             ui.line_top(r, 13.0),
-            &title,
+            title,
             FontKind::Sans,
             13.0,
             ui.st.palette.text,
@@ -3750,7 +3862,9 @@ impl App {
                 if r.is_empty() {
                     self.doc.composite()
                 } else {
-                    self.doc.composite().crop(r)
+                    // Composite just the selected rect instead of the
+                    // whole canvas + crop copy (large win at 4K).
+                    self.doc.composite_region(r)
                 }
             }
             None => self.doc.composite(),
@@ -4813,6 +4927,43 @@ mod tests {
         assert!((before.1 - after.1).abs() < 1e-9, "{before:?} vs {after:?}");
     }
 
+    #[test]
+    fn visibility_toggle_is_undoable_and_marks_dirty() {
+        let mut app = test_app();
+        app.ensure_surfaces();
+        assert!(app.doc.layers[0].visible);
+        app.set_layer_visibility(0, false);
+        assert!(!app.doc.layers[0].visible);
+        assert!(app.doc.dirty);
+        assert!(app.doc.can_undo());
+        // Toggling to the same value is a no-op (no history spam).
+        app.set_layer_visibility(0, false);
+        let (labels, _) = app.doc.history_entries();
+        assert_eq!(labels.len(), 2);
+        app.doc.undo().unwrap();
+        assert!(app.doc.layers[0].visible, "undo restores visibility");
+    }
+
+    #[test]
+    fn opacity_edit_is_one_undo_step_per_focused_session() {
+        let mut app = test_app();
+        app.ensure_surfaces();
+        app.set_layer_opacity(0.5);
+        app.set_layer_opacity(0.25);
+        assert_eq!(app.doc.layers[0].opacity, 0.25);
+        let (labels, _) = app.doc.history_entries();
+        assert_eq!(labels.len(), 2, "coalesced into one edit session");
+        // Simulate losing focus and starting a new edit session.
+        app.opacity_edit_layer = None;
+        app.set_layer_opacity(0.75);
+        let (labels, _) = app.doc.history_entries();
+        assert_eq!(labels.len(), 3);
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers[0].opacity, 0.25);
+        app.doc.undo().unwrap();
+        assert_eq!(app.doc.layers[0].opacity, 1.0);
+    }
+
     /// Deterministic GUI fuzz: seeded random pointer drags, tool
     /// keys, toolbar buttons and zooms through real draw_frame
     /// calls must never panic and must keep document invariants.
@@ -4849,6 +5000,15 @@ mod tests {
         app.mark_composite_dirty();
         app.ensure_surfaces();
         let comp_ms = t.elapsed().as_secs_f64() * 1000.0;
+        let t = std::time::Instant::now();
+        waypaint_core::flood_fill(
+            &mut app.doc.active_layer_mut().raster,
+            0,
+            0,
+            [10, 200, 30, 255],
+            0,
+        );
+        let fill_ms = t.elapsed().as_secs_f64() * 1000.0;
 
         let mut app = test_app();
         app.doc = Document::new(3840, 2160, Some(WHITE));
@@ -4889,7 +5049,7 @@ mod tests {
         }
         let clip_us = t.elapsed().as_secs_f64() * 1000.0;
         eprintln!(
-            "BENCH 4k ui: 1080p={:.2}ms 2160p={:.2}ms clear4k={clear_ms:.1}ms composite4k={comp_ms:.1}ms brush64={brush64_ms:.2}ms clipboard_x1000={clip_us:.2}ms ({hits})",
+            "BENCH 4k ui: 1080p={:.2}ms 2160p={:.2}ms clear4k={clear_ms:.1}ms composite4k={comp_ms:.1}ms fill4k={fill_ms:.1}ms brush64={brush64_ms:.2}ms clipboard_x1000={clip_us:.2}ms ({hits})",
             frames[0], frames[1]
         );
     }
