@@ -41,29 +41,15 @@ release. Shapes/select preview in the frontend, commit at release.
 
 ## Load-bearing behaviours
 
-- **Paste expands the canvas** (`Document::paste` →
-  `expand_to_fit`): the frontend pastes centred; if the image
-  sticks out on any side the canvas grows that way (existing
-  pixels shift, new area is transparent in every layer) and the
-  paste lands as a new layer. Never clipped.
-- **Crop to Selection** (`Ctrl+Shift+X`, Image/Edit menus):
-  `Document::crop` clamps the selection to the canvas and shrinks
-  every layer to it.
-- History: snapshot stack capped at 64; `history_entries()` gives
-  the History-window list (entry 0 = New/Open, then each label);
-  clicking an entry `goto_history`s to it. Undo/redo restore
-  size+layers+active (path/dirty are frontend-side: dirty set on
-  restore, cleared on save).
-- Clipboard: core `wl_data_device` offers we own carry either
-  image/png (Copy) or text (text-field cut/copy queues
-  `clipboard_out`). Image paste prefers image/png, then
-  jpeg/bmp/webp/gif; reads block briefly in the event handler
-  (bounded poll loop like waypad's text receive). Pastes keep
-  full physical resolution (a Spectacle screenshot at 200% is
-  2x logical pixels — resampling it into the document blurs
-  text); a paste that expands the canvas switches the view to
-  device-pixel zoom (1 image px = 1 device px, nearest) so
-  screenshots render pixel-perfect.
+- **Paste (Photoshop-style)** (`trim_transparent` +
+  `placed_paste_rect` + `paste_at`): trimmed to content, centred
+  new layer with an offset (may overflow, pixels retained).
+  Oversized pastes prompt Expand / Paste Anyway / Cancel
+  (`Dialog::ExpandPaste`); Expand shifts all layers via
+  `expand_to_fit`. Layers carry `ox/oy` offsets and are not
+  necessarily canvas-sized; painting converts canvas<->local
+  coords and grows bounds on demand (`ensure_active_bounds`),
+  and Move Layer drags the offset (no raster resampling).
 - Perf (4K canvases): cairo surfaces are cached (composite at
   full res, layers as 44x27 thumbnails). Strokes/shapes/clear
   mark only the changed region (`mark_region_dirty`); the next

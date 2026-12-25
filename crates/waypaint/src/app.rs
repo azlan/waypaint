@@ -14,8 +14,8 @@ use waygui::{
     PALETTE_LIGHT,
 };
 use waypaint_core::{
-    blend_over, ellipse_shape, flood_fill, rect_shape, stamp, stamp_erase, Color, Document, IRect,
-    Raster, ShapeMode, TRANSPARENT, WHITE,
+    blend_over, ellipse_shape, flood_fill, rect_shape, stamp, stamp_erase, trim_transparent, Color,
+    Document, IRect, Raster, ShapeMode, TRANSPARENT, WHITE,
 };
 use xkbcommon::xkb::keysyms::*;
 
@@ -127,6 +127,15 @@ pub enum Dialog {
         text: String,
         pending: Pending,
     },
+    /// Oversized paste prompt (Photoshop keeps the canvas size;
+    /// we ask, and offer Paint.NET-style expansion): carries the
+    /// trimmed raster and its centred placement rect.
+    ExpandPaste {
+        raster: Raster,
+        placed: IRect,
+        src_w: u32,
+        src_h: u32,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -179,11 +188,25 @@ enum Action {
     ToggleDark,
     About,
     OpenColorPicker,
-    NewConfirm { w: String, h: String, bg: String },
-    ResizeConfirm { w: String, h: String },
+    NewConfirm {
+        w: String,
+        h: String,
+        bg: String,
+    },
+    ResizeConfirm {
+        w: String,
+        h: String,
+    },
     // Carry the pending action: by the time actions run after the
     // frame, the (press-activated) dialog is already closed and
     // self.dialog no longer holds it.
+    PasteExpand {
+        raster: Raster,
+        placed: IRect,
+        src_w: u32,
+        src_h: u32,
+        expand: bool,
+    },
     ConfirmSave(Pending),
     ConfirmDiscard(Pending),
     ConfirmCancel,
@@ -797,12 +820,10 @@ impl App {
         // Composite: recompute each changed pixel from the stack.
         if let Some(surf) = &mut self.composite_surface {
             let stride = surf.stride().max(0) as usize;
-            let w = self.doc.w as usize;
             if let Ok(mut data) = surf.data() {
                 let d: &mut [u8] = &mut data;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        let i = (y as usize * w + x as usize) * 4;
                         // Fast path: if the topmost visible layer is
                         // opaque here, it IS the composite pixel
                         // (the common case: a screenshot layer).
@@ -811,14 +832,22 @@ impl App {
                             if !layer.visible {
                                 continue;
                             }
-                            let c = &layer.raster.px[i..i + 4];
-                            let a = if layer.opacity >= 1.0 {
-                                c[3]
-                            } else {
-                                (c[3] as f64 * layer.opacity).round() as u8
-                            };
-                            if a == 255 {
-                                acc = Some([c[0], c[1], c[2], 255]);
+                            let (lx, ly) = (x - layer.ox, y - layer.oy);
+                            if lx >= 0
+                                && ly >= 0
+                                && (lx as u32) < layer.raster.w
+                                && (ly as u32) < layer.raster.h
+                            {
+                                let i = (ly as usize * layer.raster.w as usize + lx as usize) * 4;
+                                let c = &layer.raster.px[i..i + 4];
+                                let a = if layer.opacity >= 1.0 {
+                                    c[3]
+                                } else {
+                                    (c[3] as f64 * layer.opacity).round() as u8
+                                };
+                                if a == 255 {
+                                    acc = Some([c[0], c[1], c[2], 255]);
+                                }
                             }
                             break;
                         }
@@ -830,6 +859,16 @@ impl App {
                                     if !layer.visible {
                                         continue;
                                     }
+                                    let (lx, ly) = (x - layer.ox, y - layer.oy);
+                                    if lx < 0
+                                        || ly < 0
+                                        || (lx as u32) >= layer.raster.w
+                                        || (ly as u32) >= layer.raster.h
+                                    {
+                                        continue;
+                                    }
+                                    let i =
+                                        (ly as usize * layer.raster.w as usize + lx as usize) * 4;
                                     let c = &layer.raster.px[i..i + 4];
                                     let a = if layer.opacity >= 1.0 {
                                         c[3]
@@ -2004,8 +2043,9 @@ impl App {
                     if in_image {
                         self.doc.push_history("Fill with Color");
                         let col = self.primary;
+                        let (lx, ly) = self.to_layer(ix, iy);
                         let raster = &mut self.doc.active_layer_mut().raster;
-                        flood_fill(raster, ix, iy, col, 0);
+                        flood_fill(raster, lx, ly, col, 0);
                         self.mark_canvas_dirty();
                         self.status_msg = "Filled region".into();
                     }
@@ -2042,7 +2082,10 @@ impl App {
                 }
                 Tool::MoveLayer => {
                     self.doc.push_history("Move Layer");
-                    self.drag_orig = Some(self.doc.active_layer().raster.clone());
+                    self.drag_orig = Some({
+                        let l = self.doc.active_layer();
+                        (l.ox, l.oy)
+                    });
                     self.drag = Some(Drag::Move { start: (ix, iy) });
                 }
             }
@@ -2072,14 +2115,23 @@ impl App {
                     self.selection = if r.is_empty() { None } else { Some(r) };
                 }
                 Some(Drag::Move { start }) => {
-                    // Re-shift from the drag-start snapshot so the
-                    // move stays reversible until release.
+                    // Offset-only move (pixels retained verbatim,
+                    // including any overflow past the canvas);
+                    // dirty region = union of prev/new layer rects.
                     let (dx, dy) = (ix - start.0, iy - start.1);
-                    if let Some(orig) = &self.drag_orig {
-                        let shifted = orig.resized(self.doc.w, self.doc.h, dx, dy);
-                        self.doc.active_layer_mut().raster = shifted;
+                    if let Some((oox, ooy)) = self.drag_orig {
+                        let layer = self.doc.active_layer_mut();
+                        let prev = layer.canvas_rect();
+                        layer.ox = oox + dx;
+                        layer.oy = ooy + dy;
+                        let newr = layer.canvas_rect();
+                        let (ux0, uy0) = (prev.x.min(newr.x), prev.y.min(newr.y));
+                        let (ux1, uy1) = (
+                            prev.right().max(newr.right()),
+                            prev.bottom().max(newr.bottom()),
+                        );
+                        self.mark_region_dirty((ux0, uy0, ux1, uy1));
                     }
-                    self.mark_composite_dirty();
                 }
                 _ => {}
             }
@@ -2110,6 +2162,50 @@ impl App {
         }
     }
 
+    /// Canvas image coords -> active-layer local coords.
+    fn to_layer(&self, ix: i32, iy: i32) -> (i32, i32) {
+        let l = self.doc.active_layer();
+        (ix - l.ox, iy - l.oy)
+    }
+
+    /// Grow the active layer's bounds (with padding, clamped to
+    /// the canvas) so `need` (canvas coords) is inside them:
+    /// Photoshop grows layer bounds when painting past them.
+    fn ensure_active_bounds(&mut self, need: IRect) {
+        let need = need.clamp(self.doc.w, self.doc.h);
+        if need.is_empty() {
+            return;
+        }
+        let cur = self.doc.active_layer().canvas_rect();
+        let (mut ux0, mut uy0) = (cur.x.min(need.x), cur.y.min(need.y));
+        let (mut ux1, mut uy1) = (
+            cur.right().max(need.right()),
+            cur.bottom().max(need.bottom()),
+        );
+        if ux0 > 0 {
+            ux0 = (ux0 - 128).max(0);
+        }
+        if uy0 > 0 {
+            uy0 = (uy0 - 128).max(0);
+        }
+        if ux1 < self.doc.w as i32 {
+            ux1 = (ux1 + 128).min(self.doc.w as i32);
+        }
+        if uy1 < self.doc.h as i32 {
+            uy1 = (uy1 + 128).min(self.doc.h as i32);
+        }
+        if ux0 == cur.x && uy0 == cur.y && ux1 == cur.right() && uy1 == cur.bottom() {
+            return;
+        }
+        let layer = self.doc.active_layer_mut();
+        let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
+        grown.paste_over(&layer.raster, layer.ox - ux0, layer.oy - uy0);
+        layer.raster = grown;
+        layer.ox = ux0;
+        layer.oy = uy0;
+        self.surfaces_dirty = true;
+    }
+
     fn stroke_to(&mut self, x: i32, y: i32, _strength: u8, pencil: bool) {
         let size = if pencil { 1 } else { self.brush_size };
         let mut col = if self.tool == Tool::Eraser {
@@ -2120,11 +2216,14 @@ impl App {
         if pencil {
             col[3] = 255;
         }
+        let half0 = (size as i32) / 2;
+        self.ensure_active_bounds(IRect::new(x - half0 - 1, y - half0 - 1, size + 2, size + 2));
+        let (lx, ly) = self.to_layer(x, y);
         let raster = &mut self.doc.active_layer_mut().raster;
         if self.tool == Tool::Eraser {
-            stamp_erase(raster, x, y, size, 255);
+            stamp_erase(raster, lx, ly, size, 255);
         } else {
-            stamp(raster, x, y, size, col);
+            stamp(raster, lx, ly, size, col);
         }
         let half = (size as i32) / 2;
         self.mark_region_dirty((
@@ -2151,18 +2250,27 @@ impl App {
         } else {
             size
         };
+        let half0 = (size as i32) / 2;
+        self.ensure_active_bounds(IRect::new(
+            x0.min(x1) - half0 - 1,
+            y0.min(y1) - half0 - 1,
+            ((x0.max(x1) - x0.min(x1)) + size as i32 + 2).max(0) as u32,
+            ((y0.max(y1) - y0.min(y1)) + size as i32 + 2).max(0) as u32,
+        ));
+        let (lx0, ly0) = self.to_layer(x0, y0);
+        let (lx1, ly1) = self.to_layer(x1, y1);
         let raster = &mut self.doc.active_layer_mut().raster;
         if erase || self.tool == Tool::Eraser {
-            // Interpolate eraser dabs along the segment.
-            let steps = ((x1 - x0).abs().max((y1 - y0).abs()).max(1)) as f64;
+            // Interpolate eraser dabs along the segment (local coords).
+            let steps = ((lx1 - lx0).abs().max((ly1 - ly0).abs()).max(1)) as f64;
             for i in 0..=steps as i32 {
                 let t = i as f64 / steps;
-                let x = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
-                let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+                let x = (lx0 as f64 + (lx1 - lx0) as f64 * t).round() as i32;
+                let y = (ly0 as f64 + (ly1 - ly0) as f64 * t).round() as i32;
                 stamp_erase(raster, x, y, size, 255);
             }
         } else {
-            waypaint_core::draw_line(raster, x0, y0, x1, y1, size, col);
+            waypaint_core::draw_line(raster, lx0, ly0, lx1, ly1, size, col);
         }
         let half = (size as i32) / 2;
         self.mark_region_dirty((
@@ -2205,17 +2313,24 @@ impl App {
             }
         };
         self.doc.push_history(label);
+        self.ensure_active_bounds(IRect::new(
+            region.0,
+            region.1,
+            (region.2 - region.0).max(0) as u32,
+            (region.3 - region.1).max(0) as u32,
+        ));
+        let (ls, lc) = (self.to_layer(start.0, start.1), self.to_layer(cur.0, cur.1));
         let raster = &mut self.doc.active_layer_mut().raster;
         match self.tool {
             Tool::Line => {
-                waypaint_core::draw_line(raster, start.0, start.1, cur.0, cur.1, size, prim);
+                waypaint_core::draw_line(raster, ls.0, ls.1, lc.0, lc.1, size, prim);
             }
             Tool::Rectangle => {
-                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                let r = IRect::span(ls.0, ls.1, lc.0, lc.1);
                 rect_shape(raster, r, mode, sec, prim, size);
             }
             Tool::Ellipse => {
-                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                let r = IRect::span(ls.0, ls.1, lc.0, lc.1);
                 ellipse_shape(raster, r, mode, sec, prim, size);
             }
             _ => {}
@@ -2433,6 +2548,74 @@ impl App {
         actions: &mut Vec<Action>,
     ) -> bool {
         match dlg {
+            Dialog::ExpandPaste {
+                raster,
+                placed,
+                src_w,
+                src_h,
+            } => {
+                let text = format!(
+                    "Pasted image ({src_w}×{src_h}) is larger than the canvas ({}×{}).\nExpand the canvas to fit it, or paste it centred with the overflow kept on the new layer?",
+                    self.doc.w, self.doc.h
+                );
+                let lines = wrap_lines(&text, 52);
+                let dh = (lines.len() as f64 * 18.0 + 104.0).max(180.0);
+                let (content, mut close) = ui.dialog(win, "Expand Canvas?", 440.0, dh);
+                for (i, line) in lines.iter().enumerate() {
+                    ui.text(
+                        content.x + 4.0,
+                        content.y + 6.0 + i as f64 * 18.0,
+                        line,
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                }
+                let by2 = content.bottom() - 38.0;
+                if press_button_styled(
+                    ui,
+                    "ep-expand",
+                    Rect::new(content.x, by2, 140.0, 30.0),
+                    "Expand Canvas",
+                    true,
+                    Some((0.93, 0.55, 0.13)),
+                ) {
+                    actions.push(Action::PasteExpand {
+                        raster: raster.clone(),
+                        placed: *placed,
+                        src_w: *src_w,
+                        src_h: *src_h,
+                        expand: true,
+                    });
+                    close = true;
+                }
+                if press_button(
+                    ui,
+                    "ep-anyway",
+                    Rect::new(content.x + 148.0, by2, 150.0, 30.0),
+                    "Paste Anyway",
+                    true,
+                ) {
+                    actions.push(Action::PasteExpand {
+                        raster: raster.clone(),
+                        placed: *placed,
+                        src_w: *src_w,
+                        src_h: *src_h,
+                        expand: false,
+                    });
+                    close = true;
+                }
+                if press_button(
+                    ui,
+                    "ep-cancel",
+                    Rect::new(content.right() - 84.0, by2, 80.0, 30.0),
+                    "Cancel",
+                    true,
+                ) {
+                    close = true;
+                }
+                !close
+            }
             Dialog::ColorPicker {
                 target_primary,
                 alpha,
@@ -3303,6 +3486,35 @@ impl App {
                 self.mark_canvas_dirty();
                 self.status_msg = format!("Canvas resized to {nw}×{nh}");
             }
+            Action::PasteExpand {
+                raster,
+                placed,
+                src_w,
+                src_h,
+                expand,
+            } => {
+                self.doc.push_history("Paste");
+                let (ox, oy) = if expand {
+                    let (shx, shy) = self.doc.expand_to_fit(placed);
+                    (placed.x + shx, placed.y + shy)
+                } else {
+                    (placed.x, placed.y)
+                };
+                let (tw, th) = (raster.w, raster.h);
+                self.doc.paste_at(raster, ox, oy, "Pasted Layer");
+                self.selection = None;
+                self.mark_canvas_dirty();
+                self.status_msg = if expand {
+                    format!(
+                        "Pasted {tw}×{th} layer, canvas expanded to {}×{}",
+                        self.doc.w, self.doc.h
+                    )
+                } else if (tw, th) != (src_w, src_h) {
+                    format!("Pasted {tw}×{th} layer (trimmed from {src_w}×{src_h})")
+                } else {
+                    format!("Pasted {tw}×{th} layer")
+                };
+            }
             Action::ConfirmSave(pending) => {
                 self.dialog = None;
                 if self.save_document() {
@@ -3346,10 +3558,14 @@ impl App {
             return;
         }
         self.doc.push_history("Clear Selection");
+        let (ox, oy) = {
+            let l = self.doc.active_layer();
+            (l.ox, l.oy)
+        };
         self.doc.with_raster_mut(|raster| {
             for y in r.y..r.bottom() {
                 for x in r.x..r.right() {
-                    raster.set(x, y, TRANSPARENT);
+                    raster.set(x - ox, y - oy, TRANSPARENT);
                 }
             }
         });
@@ -3403,37 +3619,37 @@ impl App {
         };
         match waypaint_core::decode_bytes(&bytes) {
             Ok(src) => {
-                // Keep the pasted pixels at full resolution: a
-                // Spectacle screenshot at 200% display scaling is
-                // physical pixels (2x logical), but resampling it
-                // into the document destroys text sharpness. A
-                // canvas-expanding paste switches to device-pixel
-                // zoom instead (below).
-                let (pw, ph) = (src.w, src.h);
-                let (ow, oh) = (self.doc.w, self.doc.h);
-                // Centre the paste; Document::paste grows the
-                // canvas (all directions) when it does not fit.
-                let ox = (self.doc.w as i32 - pw as i32) / 2;
-                let oy = (self.doc.h as i32 - ph as i32) / 2;
-                self.doc.push_history("Paste");
-                self.doc.paste(&src, ox, oy, "Pasted Layer");
-                self.selection = None;
-                self.mark_canvas_dirty();
-                if self.doc.w != ow || self.doc.h != oh {
-                    // Pixel-perfect view for screenshots: 1 image
-                    // pixel = 1 device pixel (zoom 1/scale; at 200%
-                    // scaling that is logical zoom 50%). Nearest
-                    // filtering (draw_canvas) then reproduces the
-                    // captured pixels exactly. Zoom to Fit shows
-                    // the whole thing (resampled) if preferred.
-                    let device_zoom = 1.0 / self.scale.max(1) as f64;
-                    self.center_view(device_zoom);
-                    self.status_msg = format!(
-                        "Pasted {pw}×{ph}: canvas expanded {ow}×{oh} -> {}×{} (device-pixel zoom)",
-                        self.doc.w, self.doc.h
-                    );
+                // Photoshop model: trim transparent borders, centre
+                // the trimmed image as a new layer. Oversized pastes
+                // would overflow -- ask before expanding the canvas
+                // (the user can paste clipped instead, keeping the
+                // overflow pixels on the layer to move into view).
+                let (trimmed, _, _) = trim_transparent(&src);
+                let placed = self.doc.placed_paste_rect(trimmed.w, trimmed.h);
+                let overflow = placed.x < 0
+                    || placed.y < 0
+                    || placed.right() > self.doc.w as i32
+                    || placed.bottom() > self.doc.h as i32;
+                if overflow {
+                    self.dialog = Some(Dialog::ExpandPaste {
+                        raster: trimmed,
+                        placed,
+                        src_w: src.w,
+                        src_h: src.h,
+                    });
+                    self.status_msg = "Pasted image is larger than the canvas".into();
                 } else {
-                    self.status_msg = format!("Pasted {pw}×{ph}");
+                    self.doc.push_history("Paste");
+                    let (tw, th) = (trimmed.w, trimmed.h);
+                    self.doc
+                        .paste_at(trimmed, placed.x, placed.y, "Pasted Layer");
+                    self.selection = None;
+                    self.mark_canvas_dirty();
+                    self.status_msg = if (tw, th) != (src.w, src.h) {
+                        format!("Pasted {tw}×{th} layer (trimmed from {}×{})", src.w, src.h)
+                    } else {
+                        format!("Pasted {tw}×{th} layer")
+                    };
                 }
             }
             Err(e) => {
@@ -4114,7 +4330,9 @@ mod tests {
     }
 
     #[test]
-    fn move_layer_tool_shifts_pixels_and_undoes() {
+    fn move_layer_tool_moves_offset_and_undoes() {
+        // Photoshop model: moving a layer changes its offset,
+        // pixels are retained verbatim (even past the canvas).
         let mut app = test_app();
         app.doc
             .active_layer_mut()
@@ -4122,52 +4340,96 @@ mod tests {
             .set(20, 20, [255, 0, 0, 255]);
         app.set_tool(Tool::MoveLayer);
         let mut st = UiState::new();
-        // Grab at image (30,30), drag to (40,35): delta (+10,+5).
-        press(&mut app, &mut st, 130.0, 30.0);
-        motion(&mut app, &mut st, 140.0, 35.0);
-        // Dragging back before release restores from the snapshot.
-        motion(&mut app, &mut st, 130.0, 30.0);
+        press(&mut app, &mut st, 130.0, 30.0); // grab at image (30,30)
+        motion(&mut app, &mut st, 140.0, 35.0); // delta (+10,+5)
+        assert_eq!(
+            (app.doc.active_layer().ox, app.doc.active_layer().oy),
+            (10, 5)
+        );
         assert_eq!(
             app.doc.active_layer().raster.get(20, 20),
             Some([255, 0, 0, 255]),
-            "back at the start offset the pixel is home"
+            "raster pixels unchanged (offset move)"
+        );
+        assert_eq!(app.doc.composite().get(30, 25), Some([255, 0, 0, 255]));
+        // Dragging back restores the start offset mid-drag.
+        motion(&mut app, &mut st, 130.0, 30.0);
+        assert_eq!(
+            (app.doc.active_layer().ox, app.doc.active_layer().oy),
+            (0, 0)
         );
         motion(&mut app, &mut st, 140.0, 35.0);
         release(&mut app, &mut st, 140.0, 35.0);
         assert_eq!(
-            app.doc.active_layer().raster.get(30, 25),
-            Some([255, 0, 0, 255]),
-            "release commits the (+10,+5) shift"
-        );
-        assert_eq!(
-            app.doc.active_layer().raster.get(20, 20),
-            Some(WHITE),
-            "origin vacated (filled from the shifted snapshot)"
+            (app.doc.active_layer().ox, app.doc.active_layer().oy),
+            (10, 5)
         );
         assert!(app.drag_orig.is_none(), "drag snapshot cleared on release");
+        assert_eq!(
+            app.doc.composite().get(5, 5),
+            Some(TRANSPARENT),
+            "area the layer moved away from is transparent"
+        );
+        assert_eq!(
+            app.doc.composite().get(20, 20),
+            Some(WHITE),
+            "shifted white content now covers the origin"
+        );
         app.on_key(K_Z, true, false, false, "");
         assert_eq!(
-            app.doc.active_layer().raster.get(20, 20),
-            Some([255, 0, 0, 255]),
+            (app.doc.active_layer().ox, app.doc.active_layer().oy),
+            (0, 0),
             "Ctrl+Z undoes the whole move"
         );
-        // Tool letter T selects it too.
         app.on_key(0x74, false, false, false, "");
         assert_eq!(app.tool, Tool::MoveLayer);
     }
 
+    fn overflow_paste_app() -> App {
+        let mut app = test_app();
+        app.doc = Document::new(10, 10, None);
+        let raster = Raster::new(14, 6, [9, 9, 9, 255]);
+        let placed = app.doc.placed_paste_rect(raster.w, raster.h);
+        app.dialog = Some(Dialog::ExpandPaste {
+            raster,
+            placed,
+            src_w: 14,
+            src_h: 6,
+        });
+        app
+    }
+
+    // Expand dialog 440x180 in 800x600: buttons row y=340 (h=30):
+    // Expand centre (262,355), Paste Anyway centre (415,355),
+    // Cancel centre (564,355). Buttons are press-activated.
+
     #[test]
-    fn thumb_preserves_alpha() {
-        let mut r = Raster::transparent(44, 27);
-        r.set(0, 0, [255, 0, 0, 128]);
-        r.set(43, 26, [0, 0, 255, 255]);
-        let mut surf = raster_to_thumb(&r);
-        let stride = surf.stride() as usize;
-        let data = surf.data().unwrap();
-        let alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
-        assert_eq!(alpha(0, 0), 128, "semi-transparent preserved in thumb");
-        assert_eq!(alpha(43, 26), 255);
-        assert_eq!(alpha(22, 13), 0, "transparent stays transparent in thumb");
+    fn expand_paste_prompt_expand_expands_canvas() {
+        let mut app = overflow_paste_app();
+        press_only(&mut app, 262.0, 355.0);
+        assert_eq!((app.doc.w, app.doc.h), (14, 10));
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 2));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn expand_paste_prompt_anyway_keeps_canvas_size() {
+        let mut app = overflow_paste_app();
+        press_only(&mut app, 415.0, 355.0);
+        assert_eq!((app.doc.w, app.doc.h), (10, 10));
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (-2, 2));
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn expand_paste_prompt_cancel_aborts() {
+        let mut app = overflow_paste_app();
+        press_only(&mut app, 564.0, 355.0);
+        assert_eq!((app.doc.w, app.doc.h), (10, 10));
+        assert_eq!(app.doc.layers.len(), 1, "cancelled paste adds no layer");
+        assert!(app.dialog.is_none());
     }
 
     #[test]

@@ -279,6 +279,13 @@ pub struct Layer {
     pub visible: bool,
     pub opacity: f64, // 0..=1
     pub raster: Raster,
+    /// Canvas-space position of the raster's top-left corner.
+    /// Layers are not required to be canvas-sized (Photoshop
+    /// model): a pasted layer is trimmed to its content and may
+    /// overflow the canvas on any side; only the intersection
+    /// with the canvas is composited/visible.
+    pub ox: i32,
+    pub oy: i32,
 }
 
 impl Layer {
@@ -288,7 +295,16 @@ impl Layer {
             visible: true,
             opacity: 1.0,
             raster: Raster::transparent(w, h),
+            ox: 0,
+            oy: 0,
         }
+    }
+}
+
+impl Layer {
+    /// This layer's rect in canvas coordinates.
+    pub fn canvas_rect(&self) -> IRect {
+        IRect::new(self.ox, self.oy, self.raster.w, self.raster.h)
     }
 }
 
@@ -440,78 +456,125 @@ impl Document {
 
     // ---- canvas-level ops (call push_history first) ----
 
-    /// Resize the canvas keeping the top-left anchor (Image >
-    /// Resize, without resampling).
+    /// Resize the canvas (Photoshop Canvas Size semantics):
+    /// only the canvas bounds change. Layer pixels are retained
+    /// as-is -- newly exposed area reveals layer content that
+    /// overflowed, shrunk bounds clip it in the composite.
     pub fn resize_canvas(&mut self, nw: u32, nh: u32) {
-        let (nw, nh) = (nw.max(1), nh.max(1));
-        for layer in &mut self.layers {
-            layer.raster = layer.raster.resized(nw, nh, 0, 0);
-        }
-        self.w = nw;
-        self.h = nh;
+        self.w = nw.max(1);
+        self.h = nh.max(1);
     }
 
-    /// Crop every layer to `rect` (clamped): the canvas shrinks to
-    /// the selection (Image > Crop to Selection).
+    /// Crop the canvas to `rect` (clamped): every layer is
+    /// intersected with the new canvas (pixels outside are
+    /// discarded) and re-offset relative to the new origin
+    /// (Image > Crop to Selection).
     pub fn crop(&mut self, rect: IRect) {
         let r = rect.clamp(self.w, self.h);
         if r.is_empty() {
             return;
         }
         for layer in &mut self.layers {
-            layer.raster = layer.raster.crop(r);
+            let lr = layer.canvas_rect();
+            let ix0 = lr.x.max(r.x);
+            let iy0 = lr.y.max(r.y);
+            let ix1 = lr.right().min(r.right());
+            let iy1 = lr.bottom().min(r.bottom());
+            if ix1 <= ix0 || iy1 <= iy0 {
+                // Entirely outside the new canvas: keep a 1x1
+                // transparent raster at the relative offset.
+                layer.raster = Raster::transparent(1, 1);
+                layer.ox -= r.x;
+                layer.oy -= r.y;
+            } else {
+                let local = IRect::new(
+                    ix0 - lr.x,
+                    iy0 - lr.y,
+                    (ix1 - ix0) as u32,
+                    (iy1 - iy0) as u32,
+                );
+                layer.raster = layer.raster.crop(local);
+                layer.ox = ix0 - r.x;
+                layer.oy = iy0 - r.y;
+            }
         }
         self.w = r.w;
         self.h = r.h;
     }
 
-    /// Grow the canvas (shifting all layers) so the rect
-    /// `(x, y, w, h)` fits, in any direction. Returns the rect's
-    /// origin in the grown canvas.
-    pub fn expand_to_fit(&mut self, x: i32, y: i32, w: u32, h: u32) -> (i32, i32) {
-        let nx0 = x.min(0);
-        let ny0 = y.min(0);
-        let nx1 = (x + w as i32).max(self.w as i32);
-        let ny1 = (y + h as i32).max(self.h as i32);
-        let (nw, nh) = ((nx1 - nx0) as u32, (ny1 - ny0) as u32);
-        if nw != self.w || nh != self.h {
+    /// Grow the canvas to include `rect` (canvas coords),
+    /// shifting every layer by the same amount so existing
+    /// content stays put relative to the new origin. Returns
+    /// the shift applied (add it to `rect`'s origin).
+    pub fn expand_to_fit(&mut self, rect: IRect) -> (i32, i32) {
+        let nx0 = rect.x.min(0);
+        let ny0 = rect.y.min(0);
+        let nx1 = rect.right().max(self.w as i32);
+        let ny1 = rect.bottom().max(self.h as i32);
+        let (shx, shy) = (-nx0, -ny0);
+        if shx != 0 || shy != 0 {
             for layer in &mut self.layers {
-                layer.raster = layer.raster.resized(nw, nh, -nx0, -ny0);
+                layer.ox += shx;
+                layer.oy += shy;
             }
-            self.w = nw;
-            self.h = nh;
         }
-        (x - nx0, y - ny0)
+        self.w = (nx1 - nx0) as u32;
+        self.h = (ny1 - ny0) as u32;
+        (shx, shy)
     }
 
-    /// Paste `src` as a new layer at `(x, y)`, growing the canvas
-    /// first when the pasted image sticks out (Paint.NET enlarges
-    /// the image rather than clipping the paste). Returns the
-    /// origin the paste landed at after any growth.
-    pub fn paste(&mut self, src: &Raster, x: i32, y: i32, name: &str) -> (i32, i32) {
-        let (ox, oy) = self.expand_to_fit(x, y, src.w, src.h);
-        let mut layer = Layer::new(name, self.w, self.h);
-        layer.raster.paste_over(src, ox, oy);
+    /// Where a pasted layer of the given size lands when centred
+    /// on the canvas (Photoshop Paste behaviour; may overflow
+    /// the canvas on any side).
+    pub fn placed_paste_rect(&self, tw: u32, th: u32) -> IRect {
+        IRect::new(
+            (self.w as i32 - tw as i32).div_euclid(2),
+            (self.h as i32 - th as i32).div_euclid(2),
+            tw,
+            th,
+        )
+    }
+
+    /// Paste `raster` as a new layer at canvas offset `(ox, oy)`
+    /// (Photoshop model: the layer is exactly the pasted image --
+    /// typically pre-trimmed via `trim_transparent` -- centred by
+    /// the caller, possibly overflowing the canvas). Returns the
+    /// new layer index (now active).
+    pub fn paste_at(&mut self, raster: Raster, ox: i32, oy: i32, name: &str) -> usize {
+        let mut layer = Layer::new(name, raster.w, raster.h);
+        layer.raster = raster;
+        layer.ox = ox;
+        layer.oy = oy;
         self.layers.push(layer);
         self.active = self.layers.len() - 1;
-        (ox, oy)
+        self.active
     }
 
     pub fn flip_horizontal(&mut self) {
+        let w = self.w as i32;
         for layer in &mut self.layers {
             flip_h(&mut layer.raster);
+            layer.ox = w - (layer.ox + layer.raster.w as i32);
         }
     }
 
     pub fn flip_vertical(&mut self) {
+        let h = self.h as i32;
         for layer in &mut self.layers {
             flip_v(&mut layer.raster);
+            layer.oy = h - (layer.oy + layer.raster.h as i32);
         }
     }
 
     pub fn rotate90_cw(&mut self) {
+        let old_h = self.h as i32;
         for layer in &mut self.layers {
+            let (oox, ooy) = (layer.ox, layer.oy);
+            let oh = layer.raster.h as i32;
             layer.raster = rotate_cw(&layer.raster);
+            // CW: rect (ox, oy, w, h) -> (oldH - oy - h, ox, h, w).
+            layer.ox = old_h - (ooy + oh);
+            layer.oy = oox;
         }
         std::mem::swap(&mut self.w, &mut self.h);
     }
@@ -547,19 +610,35 @@ impl Document {
     }
 
     /// Blend the active layer over the one below and remove it
-    /// (no-op on the bottom layer).
+    /// (no-op on the bottom layer). The merged layer covers the
+    /// union of both layers' canvas rects.
     pub fn merge_down(&mut self) {
         if self.active == 0 || self.layers.len() < 2 {
             return;
         }
         let top = self.layers[self.active].clone();
-        let below = &mut self.layers[self.active - 1];
         if top.visible {
+            let bi = self.active - 1;
+            let (brect, trect) = (self.layers[bi].canvas_rect(), top.canvas_rect());
+            let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
+            let (ux1, uy1) = (
+                brect.right().max(trect.right()),
+                brect.bottom().max(trect.bottom()),
+            );
+            let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
+            {
+                let below = &self.layers[bi];
+                grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
+            }
             let mut scaled = top.raster.clone();
             if top.opacity < 1.0 {
                 scale_alpha(&mut scaled, top.opacity);
             }
-            below.raster.paste_over(&scaled, 0, 0);
+            grown.paste_over(&scaled, top.ox - ux0, top.oy - uy0);
+            let below = &mut self.layers[bi];
+            below.raster = grown;
+            below.ox = ux0;
+            below.oy = uy0;
         }
         self.layers.remove(self.active);
         self.active -= 1;
@@ -573,11 +652,11 @@ impl Document {
                 continue;
             }
             if layer.opacity >= 1.0 {
-                out.paste_over(&layer.raster, 0, 0);
+                out.paste_over(&layer.raster, layer.ox, layer.oy);
             } else {
                 let mut scaled = layer.raster.clone();
                 scale_alpha(&mut scaled, layer.opacity);
-                out.paste_over(&scaled, 0, 0);
+                out.paste_over(&scaled, layer.ox, layer.oy);
             }
         }
         out
@@ -587,6 +666,32 @@ impl Document {
     pub fn pick(&self, x: i32, y: i32) -> Option<Color> {
         self.composite().get(x, y)
     }
+}
+
+/// Trim fully-transparent borders (Photoshop copies only the
+/// pixel bounding box). Returns (trimmed, trim_x, trim_y); an
+/// all-transparent raster trims to 1x1 transparent at (0,0).
+pub fn trim_transparent(src: &Raster) -> (Raster, i32, i32) {
+    let (mut x0, mut y0) = (src.w, src.h);
+    let (mut x1, mut y1) = (0u32, 0u32);
+    let mut found = false;
+    for y in 0..src.h {
+        for x in 0..src.w {
+            if src.px[((y * src.w + x) * 4 + 3) as usize] > 0 {
+                found = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x);
+                y1 = y1.max(y);
+            }
+        }
+    }
+    if !found || src.w == 0 || src.h == 0 {
+        return (Raster::transparent(1, 1), 0, 0);
+    }
+    let rect = IRect::new(x0 as i32, y0 as i32, x1 - x0 + 1, y1 - y0 + 1);
+    let trimmed = src.crop(rect);
+    (trimmed, x0 as i32, y0 as i32)
 }
 
 fn scale_alpha(r: &mut Raster, factor: f64) {
@@ -879,89 +984,113 @@ mod tests {
     }
 
     #[test]
-    fn paste_bigger_than_canvas_expands_right_and_bottom() {
+    fn paste_bigger_overflows_without_expanding_canvas() {
+        // Photoshop model: canvas size unchanged, pasted layer
+        // centred and overflowing (pixels retained on the layer).
         let mut doc = doc_with(10, 10);
         let src = Raster::new(14, 6, [9, 9, 9, 255]);
-        let (ox, oy) = doc.paste(&src, 4, 2, "Pasted");
-        assert_eq!((ox, oy), (4, 2));
-        assert_eq!((doc.w, doc.h), (18, 10)); // 4+14 wide, 2+6 fits height
+        let (trimmed, _, _) = trim_transparent(&src);
+        let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
+        assert_eq!(placed, IRect::new(-2, 2, 14, 6));
+        doc.paste_at(trimmed, placed.x, placed.y, "Pasted");
+        assert_eq!((doc.w, doc.h), (10, 10), "canvas unchanged");
         assert_eq!(doc.layers.len(), 2);
-        let top = &doc.layers[1].raster;
-        assert_eq!(top.get(17, 7), Some([9, 9, 9, 255]));
-        assert_eq!(top.get(3, 2), Some(TRANSPARENT));
+        let top = &doc.layers[1];
+        assert_eq!((top.ox, top.oy), (-2, 2));
+        assert_eq!(top.raster.get(13, 5), Some([9, 9, 9, 255]));
+        assert_eq!(doc.composite().get(0, 2), Some([9, 9, 9, 255]));
+        assert_eq!(doc.composite().get(9, 7), Some([9, 9, 9, 255]));
     }
 
     #[test]
-    fn paste_bigger_in_both_dims_centered_expands_everywhere() {
-        // Big paste anchored at a negative offset (centered paste):
-        // the canvas grows left/top too, shifting existing pixels.
-        let mut doc = doc_with(10, 10);
-        doc.active_layer_mut().raster.set(0, 0, [255, 0, 0, 255]);
-        let src = Raster::new(20, 20, [0, 0, 255, 255]);
-        let (ox, oy) = doc.paste(&src, -5, -5, "Pasted");
-        assert_eq!((ox, oy), (0, 0));
-        assert_eq!((doc.w, doc.h), (20, 20));
-        // Existing red pixel shifted by the left/top growth.
-        assert_eq!(doc.layers[0].raster.get(5, 5), Some([255, 0, 0, 255]));
-        assert_eq!(doc.layers[1].raster.get(0, 0), Some([0, 0, 255, 255]));
+    fn paste_trimmed_centered_alpha() {
+        // Transparent borders are trimmed; semi-transparent and
+        // transparent pixels inside the bounds keep exact alpha.
+        let mut doc = Document::new(10, 10, Some(WHITE));
+        let mut src = Raster::transparent(6, 4);
+        src.set(2, 1, [255, 0, 0, 128]);
+        src.set(4, 2, [0, 0, 255, 255]);
+        let (trimmed, tx, ty) = trim_transparent(&src);
+        assert_eq!((tx, ty), (2, 1));
+        assert_eq!((trimmed.w, trimmed.h), (3, 2));
+        let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
+        assert_eq!(placed, IRect::new(3, 4, 3, 2));
+        doc.paste_at(trimmed, placed.x, placed.y, "Pasted Layer");
+        let top = &doc.layers[1];
+        assert_eq!(top.raster.get(0, 0), Some([255, 0, 0, 128]));
+        assert_eq!(top.raster.get(1, 0), Some(TRANSPARENT));
+        assert_eq!(top.raster.get(2, 1), Some([0, 0, 255, 255]));
+        let flat = doc.composite();
+        assert_eq!(
+            flat.get(3, 4),
+            Some([255, 127, 127, 255]),
+            "semi red over white"
+        );
+        assert_eq!(flat.get(4, 4), Some(WHITE), "transparent reveals below");
+        assert_eq!(flat.get(5, 5), Some([0, 0, 255, 255]));
+        assert_eq!((doc.w, doc.h), (10, 10));
     }
 
     #[test]
-    fn paste_inside_canvas_does_not_grow_it() {
+    fn paste_inside_centered() {
         let mut doc = doc_with(10, 10);
         let src = Raster::new(4, 4, [1, 2, 3, 255]);
-        let (ox, oy) = doc.paste(&src, 3, 3, "Pasted");
-        assert_eq!((ox, oy), (3, 3));
-        assert_eq!((doc.w, doc.h), (10, 10));
-        // Pixels land at the requested offset (not shifted to 0,0).
-        assert_eq!(doc.layers[1].raster.get(3, 3), Some([1, 2, 3, 255]));
-        assert_eq!(doc.layers[1].raster.get(6, 6), Some([1, 2, 3, 255]));
-        assert_eq!(doc.layers[1].raster.get(2, 3), Some(TRANSPARENT));
+        let (trimmed, _, _) = trim_transparent(&src);
+        let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
+        assert_eq!(placed, IRect::new(3, 3, 4, 4));
+        doc.paste_at(trimmed, placed.x, placed.y, "Pasted");
+        assert_eq!(doc.layers[1].raster.get(0, 0), Some([1, 2, 3, 255]));
+        assert_eq!(doc.composite().get(3, 3), Some([1, 2, 3, 255]));
+        assert_eq!(doc.composite().get(6, 6), Some([1, 2, 3, 255]));
+        assert_eq!(doc.composite().get(2, 3), Some(TRANSPARENT));
     }
 
     #[test]
-    fn paste_preserves_alpha_on_new_layer() {
-        // Pasted layer must keep exact alpha: semi-transparent
-        // pixels stay semi-transparent, fully transparent src
-        // pixels stay transparent (revealing layers below), and
-        // the area outside the pasted rect is transparent.
-        let mut doc = Document::new(10, 10, Some(WHITE));
-        let mut src = Raster::transparent(4, 2);
-        src.set(0, 0, [255, 0, 0, 128]);
-        src.set(1, 0, [0, 255, 0, 0]);
-        src.set(2, 0, [0, 0, 255, 255]);
-        doc.paste(&src, 3, 3, "Pasted Layer");
-        let top = &doc.layers[1].raster;
-        assert_eq!(
-            top.get(3, 3),
-            Some([255, 0, 0, 128]),
-            "semi-transparent preserved"
-        );
-        assert_eq!(
-            top.get(4, 3),
-            Some(TRANSPARENT),
-            "transparent stays transparent"
-        );
-        assert_eq!(top.get(5, 3), Some([0, 0, 255, 255]));
-        assert_eq!(
-            top.get(0, 0),
-            Some(TRANSPARENT),
-            "outside paste is transparent"
-        );
-        // Composite: semi red over white blends; transparent
-        // src reveals the white layer below untouched.
-        let flat = doc.composite();
-        assert_eq!(flat.get(3, 3), Some([255, 127, 127, 255]));
-        assert_eq!(flat.get(4, 3), Some(WHITE));
+    fn expand_canvas_to_include_shifts_layers() {
+        let mut doc = doc_with(10, 10);
+        doc.active_layer_mut().raster.set(0, 0, [255, 0, 0, 255]);
+        let placed = IRect::new(-2, 2, 14, 6);
+        let (shx, shy) = doc.expand_to_fit(placed);
+        assert_eq!((shx, shy), (2, 0));
+        assert_eq!((doc.w, doc.h), (14, 10));
+        assert_eq!((doc.layers[0].ox, doc.layers[0].oy), (2, 0));
+        assert_eq!(doc.composite().get(2, 0), Some([255, 0, 0, 255]));
+        assert!(placed.x + shx >= 0 && placed.right() + shx <= doc.w as i32);
+        assert!(placed.y + shy >= 0 && placed.bottom() + shy <= doc.h as i32);
     }
 
     #[test]
-    fn resize_canvas_pads_and_truncates() {
+    fn crop_intersects_offset_layers() {
+        let mut doc = doc_with(10, 10);
+        let mut l = Layer::new("P", 8, 4);
+        l.raster = Raster::new(8, 4, [255, 0, 0, 255]);
+        l.ox = -3;
+        l.oy = 3;
+        doc.layers.push(l);
+        doc.crop(IRect::new(0, 0, 10, 10));
+        assert_eq!((doc.layers[1].ox, doc.layers[1].oy), (0, 3));
+        assert_eq!((doc.layers[1].raster.w, doc.layers[1].raster.h), (5, 4));
+        assert_eq!(doc.composite().get(4, 6), Some([255, 0, 0, 255]));
+        assert_eq!(doc.composite().get(5, 6), Some(TRANSPARENT));
+        // Crop to the right half: the layer falls entirely outside.
+        doc.crop(IRect::new(5, 0, 5, 10));
+        assert_eq!((doc.w, doc.h), (5, 10));
+        assert_eq!((doc.layers[1].raster.w, doc.layers[1].raster.h), (1, 1));
+        assert_eq!((doc.layers[1].ox, doc.layers[1].oy), (-5, 3));
+    }
+
+    #[test]
+    fn resize_canvas_only_changes_bounds() {
+        // Photoshop Canvas Size: layer pixels are retained even
+        // outside the new bounds (revealed again if regrown).
         let mut doc = doc_with(4, 4);
         doc.active_layer_mut().raster.set(3, 3, [255, 0, 0, 255]);
         doc.resize_canvas(6, 2);
         assert_eq!((doc.w, doc.h), (6, 2));
-        assert_eq!(doc.active_layer().raster.get(3, 1), Some(TRANSPARENT));
+        assert_eq!(doc.active_layer().raster.get(3, 3), Some([255, 0, 0, 255]));
+        assert_eq!(doc.composite().get(3, 1), Some(TRANSPARENT));
+        doc.resize_canvas(4, 4);
+        assert_eq!(doc.composite().get(3, 3), Some([255, 0, 0, 255]));
     }
 
     #[test]

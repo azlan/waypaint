@@ -19,10 +19,10 @@ windows, status bar.
 - **Crop to Selection** (`Image > Crop to Selection` or
   `Ctrl+Shift+X`): shrinks the canvas to the selection rect.
   `Del` clears the selection to transparency.
-- **Paste expands the canvas**: pasting an image that is bigger
-  than the canvas (or centred past the edge) grows the canvas —
-  in every direction needed — instead of clipping (`Ctrl+V` pastes
-  as a new layer; `Ctrl+C` copies the selection or the image).
+- **Paste (Photoshop-style)**: `Ctrl+V` pastes a trimmed, centred
+  new layer with full alpha; an oversized paste prompts to
+  expand the canvas or paste clipped (overflow stays on the
+  layer). `Ctrl+C` copies the selection or the image.
 - Layers: add/duplicate/delete/merge-down, visibility, opacity.
 - History window: every edit is listed; click an entry to step
   there, or `Ctrl+Z` / `Ctrl+Y`.

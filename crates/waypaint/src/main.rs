@@ -35,7 +35,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
-use waypaint_core::{Document, Raster};
+use waypaint_core::Document;
 use xkbcommon::xkb::{
     self, Context, KeyDirection, Keymap, State, STATE_MODS_DEPRESSED, STATE_MODS_LATCHED,
     STATE_MODS_LOCKED,
@@ -188,10 +188,10 @@ pub struct App {
     pub canvas_rect: Rect,
     pub selection: Option<waypaint_core::IRect>,
     pub drag: Option<Drag>,
-    /// Active layer raster snapshot at Move-Layer drag start
-    /// (each motion re-shifts from it, so the drag is reversible
-    /// until release commits).
-    pub drag_orig: Option<Raster>,
+    /// Active layer offset at Move-Layer drag start (each motion
+    /// re-applies the offset delta from it, so the drag is
+    /// reversible until release commits).
+    pub drag_orig: Option<(i32, i32)>,
     pub dialog: Option<Dialog>,
     pub status_msg: String,
     pub dark_theme: bool,
