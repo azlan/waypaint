@@ -13,7 +13,8 @@ windows, status bar.
 - Tools: Select, Brush, Pencil, Eraser, Fill, Picker, Line,
   Rectangle, Ellipse, Zoom. Brush size field, shape fill modes
   (Outline / Filled / Outline + Fill), primary/secondary colours
-  (`X` swaps, hex + RGBA fields, 32-colour palette; right-click a
+  (`X` swaps, hex + RGBA fields, HSV picker dialog (Pick button),
+  32-colour palette; right-click a
   palette cell for the secondary colour).
 - **Crop to Selection** (`Image > Crop to Selection` or
   `Ctrl+Shift+X`): shrinks the canvas to the selection rect.

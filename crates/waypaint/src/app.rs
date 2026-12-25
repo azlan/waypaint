@@ -917,6 +917,12 @@ impl App {
         x += 10.0;
         tbtn!("tb-undo", "Undo", self.doc.can_undo(), 56.0, Action::Undo);
         tbtn!("tb-redo", "Redo", self.doc.can_redo(), 56.0, Action::Redo);
+        // Dedicated Crop button (Crop to Selection), enabled only
+        // with a non-empty selection (same predicate as the menus).
+        let has_sel = self
+            .selection
+            .is_some_and(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+        tbtn!("tb-crop", "Crop", has_sel, 56.0, Action::CropToSelection);
         x += 10.0;
         // Brush size (editable combo).
         let tw = ui.measure("Brush:", FontKind::Sans, 12.0);
@@ -3562,6 +3568,40 @@ mod tests {
             (app.doc.w, app.doc.h),
             (100, 80),
             "undo restored the canvas"
+        );
+    }
+
+    #[test]
+    fn toolbar_crop_button_crops_selection() {
+        // Toolbar layout in an 800x600 frame (CSD title 30 + menu
+        // 26 + toolbar 38): Crop button centre is (416, 75).
+        // Toolbar buttons are release-activated: press frame, then
+        // release frame.
+        let mut app = test_app();
+        app.selection = Some(IRect::new(10, 10, 21, 31));
+        app.ui.on_press(416.0, 75.0);
+        app.left_down = true;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(416.0, 75.0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!((app.doc.w, app.doc.h), (21, 31), "Crop button cropped");
+        assert_eq!(app.selection, None);
+
+        // Disabled without a selection: clicking it is a no-op.
+        let mut app = test_app();
+        app.ui.on_press(416.0, 75.0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(416.0, 75.0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(
+            (app.doc.w, app.doc.h),
+            (100, 80),
+            "disabled Crop does nothing"
         );
     }
 
