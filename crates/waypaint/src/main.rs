@@ -35,7 +35,7 @@ use wayland_protocols::xdg::decoration::zv1::client::{
     zxdg_decoration_manager_v1, zxdg_toplevel_decoration_v1,
 };
 use wayland_protocols::xdg::shell::client::{xdg_surface, xdg_toplevel, xdg_wm_base};
-use waypaint_core::Document;
+use waypaint_core::{Document, Raster};
 use xkbcommon::xkb::{
     self, Context, KeyDirection, Keymap, State, STATE_MODS_DEPRESSED, STATE_MODS_LATCHED,
     STATE_MODS_LOCKED,
@@ -188,6 +188,10 @@ pub struct App {
     pub canvas_rect: Rect,
     pub selection: Option<waypaint_core::IRect>,
     pub drag: Option<Drag>,
+    /// Active layer raster snapshot at Move-Layer drag start
+    /// (each motion re-shifts from it, so the drag is reversible
+    /// until release commits).
+    pub drag_orig: Option<Raster>,
     pub dialog: Option<Dialog>,
     pub status_msg: String,
     pub dark_theme: bool,
@@ -296,6 +300,7 @@ impl App {
             canvas_rect: Rect::default(),
             selection: None,
             drag: None,
+            drag_orig: None,
             dialog: None,
             status_msg: String::new(),
             dark_theme: false,
@@ -701,10 +706,12 @@ impl App {
     /// Cached PNG bytes when we currently own the clipboard
     /// (no Wayland round-trip needed; see `clipboard_image`).
     pub fn own_clipboard_image(&self) -> Option<Vec<u8>> {
-        if self.own_clipboard
-            && !self.clipboard_png.is_empty()
-            && self.data_offer.as_ref().is_none_or(|(_, _, own)| *own)
-        {
+        let offer_own = self.data_offer.as_ref().map(|(_, _, own)| *own);
+        if own_cache_usable(
+            self.own_clipboard,
+            offer_own,
+            !self.clipboard_png.is_empty(),
+        ) {
             Some(self.clipboard_png.clone())
         } else {
             None
@@ -952,6 +959,19 @@ static QUIT_SIGNAL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 
 extern "C" fn handle_quit_signal(_sig: i32) {
     QUIT_SIGNAL.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the cached own-clipboard PNG may be used for paste:
+/// a present offer is authoritative (its `own` flag), the
+/// `own_clipboard` flag only covers the window before the
+/// Selection event for our offer has been dispatched.
+fn own_cache_usable(own_flag: bool, offer_own: Option<bool>, cache_nonempty: bool) -> bool {
+    cache_nonempty
+        && match offer_own {
+            Some(true) => true,
+            Some(false) => false,
+            None => own_flag,
+        }
 }
 
 /// Damage a surface region: `damage_buffer` is wl_surface v4+,
@@ -1610,10 +1630,19 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                     old.destroy();
                 }
                 let own = id.is_some() && state.expect_own_offer;
-                state.expect_own_offer = false;
-                if !own {
-                    state.own_clipboard = false;
+                if id.is_some() {
+                    // Only a real offer consumes the expectation:
+                    // republishing (destroy old source, then set
+                    // the new selection) produces an intermediate
+                    // null Selection event that must not eat it --
+                    // that was the "copy/paste works once" bug:
+                    // the second copy's offer arrived with
+                    // expect_own_offer already consumed (and
+                    // own_clipboard cleared by the null event), so
+                    // the cache shortcut stayed disabled forever.
+                    state.expect_own_offer = false;
                 }
+                state.own_clipboard = own;
                 state.data_offer = id.map(|offer| {
                     let mimes = match state.pending_offer.take() {
                         Some((pending, mimes)) if pending == offer => mimes,
@@ -1832,5 +1861,25 @@ fn main() {
         }
         app.tick(&conn, &qh);
         immediate = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn own_cache_usable_survives_republish() {
+        // Regression ("copy/paste works once, then fails"): the
+        // second copy destroys the old source, producing an
+        // intermediate null Selection event that cleared the
+        // own flag; the following own offer must still enable
+        // the cache (offer is authoritative when present).
+        assert!(own_cache_usable(false, Some(true), true));
+        assert!(own_cache_usable(true, Some(true), true));
+        assert!(own_cache_usable(true, None, true));
+        assert!(!own_cache_usable(true, Some(false), true));
+        assert!(!own_cache_usable(false, None, true));
+        assert!(!own_cache_usable(true, Some(true), false));
     }
 }

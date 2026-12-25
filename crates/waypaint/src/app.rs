@@ -40,6 +40,7 @@ pub enum Tool {
     Rectangle,
     Ellipse,
     Zoom,
+    MoveLayer,
 }
 
 impl Tool {
@@ -55,6 +56,7 @@ impl Tool {
             Tool::Rectangle => "Rectangle",
             Tool::Ellipse => "Ellipse",
             Tool::Zoom => "Zoom",
+            Tool::MoveLayer => "Move Layer",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -69,9 +71,10 @@ impl Tool {
             Tool::Rectangle => "Drag to draw a rectangle (fill = tool bar setting).",
             Tool::Ellipse => "Drag to draw an ellipse (fill = tool bar setting).",
             Tool::Zoom => "Click to zoom in; right-click to zoom out. Ctrl+wheel zooms too.",
+            Tool::MoveLayer => "Drag to move the active layer's pixels.",
         }
     }
-    pub const ALL: [Tool; 10] = [
+    pub const ALL: [Tool; 11] = [
         Tool::Select,
         Tool::Brush,
         Tool::Pencil,
@@ -82,6 +85,7 @@ impl Tool {
         Tool::Rectangle,
         Tool::Ellipse,
         Tool::Zoom,
+        Tool::MoveLayer,
     ];
 }
 
@@ -141,6 +145,9 @@ pub enum Drag {
     Pan {
         start_ptr: (f64, f64),
         start_pan: (f64, f64),
+    },
+    Move {
+        start: (i32, i32),
     },
 }
 
@@ -795,22 +802,47 @@ impl App {
                 let d: &mut [u8] = &mut data;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        let mut acc: Color = TRANSPARENT;
-                        for layer in &self.doc.layers {
+                        let i = (y as usize * w + x as usize) * 4;
+                        // Fast path: if the topmost visible layer is
+                        // opaque here, it IS the composite pixel
+                        // (the common case: a screenshot layer).
+                        let mut acc: Option<Color> = None;
+                        for layer in self.doc.layers.iter().rev() {
                             if !layer.visible {
                                 continue;
                             }
-                            let i = (y as usize * w + x as usize) * 4;
                             let c = &layer.raster.px[i..i + 4];
                             let a = if layer.opacity >= 1.0 {
                                 c[3]
                             } else {
                                 (c[3] as f64 * layer.opacity).round() as u8
                             };
-                            if a > 0 {
-                                acc = blend_over(acc, [c[0], c[1], c[2], a]);
+                            if a == 255 {
+                                acc = Some([c[0], c[1], c[2], 255]);
                             }
+                            break;
                         }
+                        let acc = match acc {
+                            Some(c) => c,
+                            None => {
+                                let mut a2: Color = TRANSPARENT;
+                                for layer in &self.doc.layers {
+                                    if !layer.visible {
+                                        continue;
+                                    }
+                                    let c = &layer.raster.px[i..i + 4];
+                                    let a = if layer.opacity >= 1.0 {
+                                        c[3]
+                                    } else {
+                                        (c[3] as f64 * layer.opacity).round() as u8
+                                    };
+                                    if a > 0 {
+                                        a2 = blend_over(a2, [c[0], c[1], c[2], a]);
+                                    }
+                                }
+                                a2
+                            }
+                        };
                         let di = y as usize * stride + x as usize * 4;
                         if di + 3 < d.len() {
                             let a = acc[3] as u32;
@@ -1978,6 +2010,11 @@ impl App {
                     let f = if self.alt_down { 1.0 / 1.5 } else { 1.5 };
                     self.zoom_at_pointer(px, py, f);
                 }
+                Tool::MoveLayer => {
+                    self.doc.push_history("Move Layer");
+                    self.drag_orig = Some(self.doc.active_layer().raster.clone());
+                    self.drag = Some(Drag::Move { start: (ix, iy) });
+                }
             }
         }
 
@@ -2004,6 +2041,16 @@ impl App {
                     let r = IRect::span(start.0, start.1, ix, iy).clamp(self.doc.w, self.doc.h);
                     self.selection = if r.is_empty() { None } else { Some(r) };
                 }
+                Some(Drag::Move { start }) => {
+                    // Re-shift from the drag-start snapshot so the
+                    // move stays reversible until release.
+                    let (dx, dy) = (ix - start.0, iy - start.1);
+                    if let Some(orig) = &self.drag_orig {
+                        let shifted = orig.resized(self.doc.w, self.doc.h, dx, dy);
+                        self.doc.active_layer_mut().raster = shifted;
+                    }
+                    self.mark_composite_dirty();
+                }
                 _ => {}
             }
         }
@@ -2013,6 +2060,10 @@ impl App {
             match self.drag.take() {
                 Some(Drag::Shape { start, cur }) => {
                     self.commit_shape(start, cur);
+                }
+                Some(Drag::Move { .. }) => {
+                    self.drag_orig = None;
+                    self.status_msg = "Layer moved".into();
                 }
                 Some(Drag::Select { .. }) => {
                     if let Some(s) = self.selection {
@@ -3505,6 +3556,7 @@ impl App {
             KEY_r | KEY_R => self.set_tool(Tool::Rectangle),
             KEY_u | KEY_U => self.set_tool(Tool::Ellipse),
             KEY_z | KEY_Z => self.set_tool(Tool::Zoom),
+            KEY_t | KEY_T => self.set_tool(Tool::MoveLayer),
             _ => {}
         }
         self.mark_dirty();
@@ -3647,6 +3699,31 @@ fn draw_tool_glyph(ui: &Ui, tool: Tool, r: Rect, rgb: waygui::Rgb) {
             ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
             let _ = ctx.stroke();
             let _ = ctx.restore();
+        }
+        Tool::MoveLayer => {
+            // Four-way arrow: cross lines + arrowheads.
+            ctx.set_line_width(1.4);
+            ctx.move_to(cx, cy - 7.0);
+            ctx.line_to(cx, cy + 7.0);
+            ctx.move_to(cx - 7.0, cy);
+            ctx.line_to(cx + 7.0, cy);
+            let _ = ctx.stroke();
+            for (dx, dy, rot) in [
+                (0.0, -7.0, 0.0),
+                (0.0, 7.0, std::f64::consts::PI),
+                (-7.0, 0.0, -std::f64::consts::FRAC_PI_2),
+                (7.0, 0.0, std::f64::consts::FRAC_PI_2),
+            ] {
+                let _ = ctx.save();
+                ctx.translate(cx + dx, cy + dy);
+                ctx.rotate(rot);
+                ctx.move_to(0.0, -3.5);
+                ctx.line_to(2.6, 1.8);
+                ctx.line_to(-2.6, 1.8);
+                ctx.close_path();
+                let _ = ctx.fill();
+                let _ = ctx.restore();
+            }
         }
         Tool::Zoom => {
             ctx.arc(cx - 2.0, cy - 2.0, 5.0, 0.0, std::f64::consts::TAU);
@@ -4004,6 +4081,49 @@ mod tests {
         click(&mut app, 530.0, 75.0);
         assert_eq!(app.doc.layers.len(), 2, "Paste added the copied layer");
         assert_eq!(app.doc.active, 1);
+    }
+
+    #[test]
+    fn move_layer_tool_shifts_pixels_and_undoes() {
+        let mut app = test_app();
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(20, 20, [255, 0, 0, 255]);
+        app.set_tool(Tool::MoveLayer);
+        let mut st = UiState::new();
+        // Grab at image (30,30), drag to (40,35): delta (+10,+5).
+        press(&mut app, &mut st, 130.0, 30.0);
+        motion(&mut app, &mut st, 140.0, 35.0);
+        // Dragging back before release restores from the snapshot.
+        motion(&mut app, &mut st, 130.0, 30.0);
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some([255, 0, 0, 255]),
+            "back at the start offset the pixel is home"
+        );
+        motion(&mut app, &mut st, 140.0, 35.0);
+        release(&mut app, &mut st, 140.0, 35.0);
+        assert_eq!(
+            app.doc.active_layer().raster.get(30, 25),
+            Some([255, 0, 0, 255]),
+            "release commits the (+10,+5) shift"
+        );
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some(WHITE),
+            "origin vacated (filled from the shifted snapshot)"
+        );
+        assert!(app.drag_orig.is_none(), "drag snapshot cleared on release");
+        app.on_key(K_Z, true, false, false, "");
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some([255, 0, 0, 255]),
+            "Ctrl+Z undoes the whole move"
+        );
+        // Tool letter T selects it too.
+        app.on_key(0x74, false, false, false, "");
+        assert_eq!(app.tool, Tool::MoveLayer);
     }
 
     #[test]
