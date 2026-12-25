@@ -987,17 +987,18 @@ impl Document {
 }
 
 /// Whether a pixel counts as visible content for paste trimming.
-/// Fully transparent pixels and the dark, low-alpha fringe of a
-/// window drop shadow are treated as empty margin; genuinely opaque
-/// pixels and coloured semi-transparent pixels are content (preserves
-/// pasted alpha art and interior transparency).
+/// Fully transparent pixels and dark semi-transparent pixels (the
+/// window drop-shadow fringe, even its denser part near the window
+/// edge) are treated as empty margin; fully opaque pixels and
+/// coloured semi-transparent pixels are content (preserves pasted
+/// alpha art and interior transparency).
 #[inline]
 fn trim_content_px(p: &[u8]) -> bool {
     let a = p[3];
     if a == 0 {
         return false;
     }
-    a >= 128 || p[0].max(p[1]).max(p[2]) >= 8
+    a == 255 || p[0].max(p[1]).max(p[2]) >= 16
 }
 
 /// Trim transparent/shadow padding from an image's borders. Returns
@@ -2168,6 +2169,11 @@ mod tests {
         }
         // Semi-transparent coloured pixel at the edge: content.
         r.set(25, 10, [255, 0, 0, 60]);
+        // Dense dark shadow right under the window (high alpha but
+        // still black shadow, not content): must be trimmed too.
+        for x in 5..26 {
+            r.set(x, 18, [0, 0, 0, 200]);
+        }
         let (trimmed, tx, ty) = trim_transparent(r);
         assert_eq!((tx, ty), (5, 6));
         assert_eq!((trimmed.w, trimmed.h), (21, 12));
