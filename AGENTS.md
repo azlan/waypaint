@@ -107,6 +107,11 @@ scaled-CTM stroke, which distorted thickness).
   wheel/triangle is Crosshair. Cursor is refreshed after redraw too
   (layout changes under a stationary pointer). `text_rects`/
   `click_rects` stay populated for sibling apps' older cursor code.
+- Menus: `draw_frame` registers `block_open_menu` and dismisses an
+  open menu on any press outside the menu bar/dropdown *before*
+  titlebar/panels/canvas draw, claiming the press so the dismissal
+  doesn't activate whatever is underneath (Waypad parity; item
+  clicks inside the dropdown still run and close the menu).
 - New Image dialog: when the clipboard holds an image, Width/Height
   default to its shadow-trimmed visible size (so a following paste
   fits with no overflow prompt); a Preset dropdown offers standard

@@ -1244,11 +1244,7 @@ impl App {
             if self.toplevel_decoration.is_none() {
                 self.csd_active = self.decoration_manager.is_none();
             }
-            let title_h = if self.csd_active {
-                self.draw_titlebar(&mut ui, w, h, &title)
-            } else {
-                0.0
-            };
+            let title_h = if self.csd_active { TITLE_H } else { 0.0 };
             let menu_y = title_h;
             let toolbar_y = title_h + MENU_H;
             let content_y = toolbar_y + TOOLBAR_H;
@@ -1284,8 +1280,29 @@ impl App {
             }
             ui.register_scroll("canvas", canvas_rect);
 
-            ui.menu_bar(0.0, menu_y, w, &menus);
+            // Register dropdown press-blocking rects BEFORE drawing
+            // titlebar/toolbar/panels/canvas. Then dismiss an open menu
+            // on a press outside the menu bar and dropdown *before*
+            // widgets see it, swallowing that press so closing the menu
+            // can't accidentally draw on the canvas or fire a panel
+            // action underneath (Waypad's outside-click menu close).
             ui.block_open_menu(&menus, menu_y + MENU_H);
+            if ui.st.open_menu.is_some() {
+                if let Some((px, py)) = ui.st.press {
+                    let in_bar = py >= menu_y && py <= menu_y + MENU_H;
+                    let in_dropdown = ui.st.block_rects.iter().any(|r| r.contains(px, py));
+                    if !in_bar && !in_dropdown {
+                        ui.st.open_menu = None;
+                        ui.st.open_submenu = None;
+                        ui.st.menu_sel = None;
+                        ui.st.press_claimed = true;
+                    }
+                }
+            }
+            if self.csd_active {
+                let _ = self.draw_titlebar(&mut ui, w, h, &title);
+            }
+            ui.menu_bar(0.0, menu_y, w, &menus);
 
             self.draw_toolbar(
                 &mut ui,
@@ -5561,6 +5578,55 @@ mod tests {
             at(&app, 436.0, 378.0),
             Some(CursorKind::Pointer),
             "dialog Cancel button is a pointer"
+        );
+    }
+
+    #[test]
+    fn click_outside_menu_closes_it_without_activating_underlying_widgets() {
+        let mut app = test_app();
+        app.set_tool(Tool::Brush);
+        app.ui.open_menu = Some("Edit".into());
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.open_menu.as_deref(), Some("Edit"));
+        // Press on the canvas, below the dropdown: menu closes, and the
+        // swallowed press must not start a stroke/history entry.
+        app.ui.on_press(300.0, 300.0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.open_menu, None, "outside press closes the menu");
+        assert_eq!(app.ui.open_submenu, None);
+        assert!(app.drag.is_none(), "canvas drag must not start");
+        assert!(!app.doc.can_undo(), "no history entry from swallowed press");
+        let (ix, iy) = app.screen_to_img(300.0, 300.0);
+        assert_eq!(app.doc.active_layer().raster.get(ix, iy), Some(WHITE));
+        app.ui.on_release(300.0, 300.0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(!app.doc.can_undo());
+    }
+
+    #[test]
+    fn click_inside_menu_dropdown_still_runs_item_and_closes() {
+        let mut app = test_app();
+        app.ui.open_menu = Some("File".into());
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.open_menu.as_deref(), Some("File"));
+        // File > New... is the first item: menu_y = 30, MENU_H = 26,
+        // dropdown item rect starts at bar_bottom - 1 + pad(4) = 59.
+        app.ui.on_press(30.0, 70.0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(30.0, 70.0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.open_menu, None, "item click closes menu");
+        assert!(
+            matches!(app.dialog, Some(Dialog::New { .. })),
+            "New... item action ran"
         );
     }
 
