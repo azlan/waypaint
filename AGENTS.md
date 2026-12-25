@@ -58,6 +58,10 @@ release. Shapes/select preview in the frontend, commit at release.
   per motion frame at 3840x2160; bench: `bench_4k_stroke`
   ignored test). Full rebuilds happen only on structural
   changes (open/undo/crop/resize/layers) via `mark_canvas_dirty`.
+  Move Layer drags paint cached below+active surfaces directly
+  (offset commits on release; ~6ms/frame at 4K). History
+  snapshots are byte-capped (256MB total) in core -- a count-only
+  cap retained >2GB on 4K multi-layer docs.
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 

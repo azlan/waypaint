@@ -239,6 +239,12 @@ impl Raster {
             .expect("raster buffer is w*h*4 by construction")
     }
 
+    /// Consuming version of `to_image_buffer` (no pixel copy).
+    pub fn into_image_buffer(self) -> image::RgbaImage {
+        image::RgbaImage::from_raw(self.w, self.h, self.px)
+            .expect("raster buffer is w*h*4 by construction")
+    }
+
     pub fn from_image_buffer(img: image::RgbaImage) -> Self {
         let (w, h) = (img.width(), img.height());
         Self {
@@ -316,9 +322,16 @@ struct Snapshot {
     active: usize,
 }
 
-/// Undo depth cap: Paint.NET history is bounded by memory/disk; a
-/// 64-snapshot stack of full rasters is our memory budget.
+/// Undo caps: at most 64 snapshots AND at most ~256MB of retained
+/// snapshot pixels. On a 4K multi-layer document one snapshot is
+/// ~40MB, so the count cap alone would retain >2GB; the byte cap
+/// bounds total history memory regardless of document size.
 const HISTORY_CAP: usize = 64;
+const HISTORY_CAP_BYTES: usize = 256 * 1024 * 1024;
+
+fn snapshot_bytes(s: &Snapshot) -> usize {
+    s.layers.iter().map(|l| l.raster.px.len()).sum()
+}
 
 pub struct Document {
     pub w: u32,
@@ -395,11 +408,39 @@ impl Document {
     /// can be undone. `label` is the History-window entry name.
     pub fn push_history(&mut self, label: impl Into<String>) {
         self.undo_stack.push((label.into(), self.snapshot()));
-        if self.undo_stack.len() > HISTORY_CAP {
+        self.redo_stack.clear();
+        self.trim_history();
+        self.dirty = true;
+    }
+
+    /// Drop oldest snapshots until both caps hold (always keeping
+    /// at least the newest entry in each stack).
+    fn trim_history(&mut self) {
+        while self.undo_stack.len() > 1 && self.history_bytes() > HISTORY_CAP_BYTES {
             self.undo_stack.remove(0);
         }
-        self.redo_stack.clear();
-        self.dirty = true;
+        while self.undo_stack.len() > HISTORY_CAP {
+            self.undo_stack.remove(0);
+        }
+        while self.redo_stack.len() > 1
+            && self
+                .redo_stack
+                .iter()
+                .map(|(_, s)| snapshot_bytes(s))
+                .sum::<usize>()
+                > HISTORY_CAP_BYTES
+        {
+            self.redo_stack.remove(0);
+        }
+    }
+
+    /// Total retained snapshot pixels (undo + redo stacks).
+    pub fn history_bytes(&self) -> usize {
+        self.undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|(_, s)| snapshot_bytes(s))
+            .sum()
     }
 
     pub fn can_undo(&self) -> bool {
@@ -415,6 +456,7 @@ impl Document {
         let cur = (label.clone(), self.snapshot());
         self.restore(snap);
         self.redo_stack.push(cur);
+        self.trim_history();
         Some(label)
     }
 
@@ -423,6 +465,7 @@ impl Document {
         let cur = (label.clone(), self.snapshot());
         self.restore(snap);
         self.undo_stack.push(cur);
+        self.trim_history();
         Some(label)
     }
 
@@ -646,9 +689,15 @@ impl Document {
 
     /// Visible layers composited bottom-to-top.
     pub fn composite(&self) -> Raster {
+        self.composite_excluding(usize::MAX)
+    }
+
+    /// Composite of all visible layers except index `skip`
+    /// (used to render under a layer being moved by drag).
+    pub fn composite_excluding(&self, skip: usize) -> Raster {
         let mut out = Raster::transparent(self.w, self.h);
-        for layer in &self.layers {
-            if !layer.visible {
+        for (i, layer) in self.layers.iter().enumerate() {
+            if !layer.visible || i == skip {
                 continue;
             }
             if layer.opacity >= 1.0 {
@@ -671,7 +720,7 @@ impl Document {
 /// Trim fully-transparent borders (Photoshop copies only the
 /// pixel bounding box). Returns (trimmed, trim_x, trim_y); an
 /// all-transparent raster trims to 1x1 transparent at (0,0).
-pub fn trim_transparent(src: &Raster) -> (Raster, i32, i32) {
+pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
     let (mut x0, mut y0) = (src.w, src.h);
     let (mut x1, mut y1) = (0u32, 0u32);
     let mut found = false;
@@ -688,6 +737,11 @@ pub fn trim_transparent(src: &Raster) -> (Raster, i32, i32) {
     }
     if !found || src.w == 0 || src.h == 0 {
         return (Raster::transparent(1, 1), 0, 0);
+    }
+    if x0 == 0 && y0 == 0 && x1 == src.w - 1 && y1 == src.h - 1 {
+        // Nothing to trim (the opaque-screenshot common case):
+        // hand the raster back without copying it.
+        return (src, 0, 0);
     }
     let rect = IRect::new(x0 as i32, y0 as i32, x1 - x0 + 1, y1 - y0 + 1);
     let trimmed = src.crop(rect);
@@ -932,17 +986,17 @@ pub fn load_raster(path: &Path) -> Result<Raster, String> {
         .map_err(|e| format!("{}: {e}", path.display()))?
         .decode()
         .map_err(|e| format!("{}: {e}", path.display()))?;
-    Ok(Raster::from_image_buffer(img.to_rgba8()))
+    Ok(Raster::from_image_buffer(img.into_rgba8()))
 }
 
 pub fn decode_bytes(bytes: &[u8]) -> Result<Raster, String> {
     let img = image::load_from_memory(bytes).map_err(|e| format!("{e}"))?;
-    Ok(Raster::from_image_buffer(img.to_rgba8()))
+    Ok(Raster::from_image_buffer(img.into_rgba8()))
 }
 
-pub fn encode_png(r: &Raster) -> Result<Vec<u8>, String> {
+pub fn encode_png(r: Raster) -> Result<Vec<u8>, String> {
     let mut buf = std::io::Cursor::new(Vec::new());
-    image::DynamicImage::ImageRgba8(r.to_image_buffer())
+    image::DynamicImage::ImageRgba8(r.into_image_buffer())
         .write_to(&mut buf, image::ImageFormat::Png)
         .map_err(|e| format!("{e}"))?;
     Ok(buf.into_inner())
@@ -950,15 +1004,15 @@ pub fn encode_png(r: &Raster) -> Result<Vec<u8>, String> {
 
 /// Save by extension (png/jpg/jpeg/bmp/gif). JPEG flattens onto
 /// white so transparency does not turn black.
-pub fn save_raster(path: &Path, r: &Raster) -> Result<(), String> {
+pub fn save_raster(path: &Path, r: Raster) -> Result<(), String> {
     let ext = path
         .extension()
         .map(|e| e.to_string_lossy().to_lowercase())
         .unwrap_or_default();
     let img = if ext == "jpg" || ext == "jpeg" {
-        image::DynamicImage::ImageRgba8(r.flatten_on(WHITE).to_image_buffer())
+        image::DynamicImage::ImageRgba8(r.flatten_on(WHITE).into_image_buffer())
     } else {
-        image::DynamicImage::ImageRgba8(r.to_image_buffer())
+        image::DynamicImage::ImageRgba8(r.into_image_buffer())
     };
     img.save(path)
         .map_err(|e| format!("{}: {e}", path.display()))
@@ -989,7 +1043,7 @@ mod tests {
         // centred and overflowing (pixels retained on the layer).
         let mut doc = doc_with(10, 10);
         let src = Raster::new(14, 6, [9, 9, 9, 255]);
-        let (trimmed, _, _) = trim_transparent(&src);
+        let (trimmed, _, _) = trim_transparent(src);
         let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
         assert_eq!(placed, IRect::new(-2, 2, 14, 6));
         doc.paste_at(trimmed, placed.x, placed.y, "Pasted");
@@ -1010,7 +1064,7 @@ mod tests {
         let mut src = Raster::transparent(6, 4);
         src.set(2, 1, [255, 0, 0, 128]);
         src.set(4, 2, [0, 0, 255, 255]);
-        let (trimmed, tx, ty) = trim_transparent(&src);
+        let (trimmed, tx, ty) = trim_transparent(src);
         assert_eq!((tx, ty), (2, 1));
         assert_eq!((trimmed.w, trimmed.h), (3, 2));
         let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
@@ -1035,7 +1089,7 @@ mod tests {
     fn paste_inside_centered() {
         let mut doc = doc_with(10, 10);
         let src = Raster::new(4, 4, [1, 2, 3, 255]);
-        let (trimmed, _, _) = trim_transparent(&src);
+        let (trimmed, _, _) = trim_transparent(src);
         let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
         assert_eq!(placed, IRect::new(3, 3, 4, 4));
         doc.paste_at(trimmed, placed.x, placed.y, "Pasted");
@@ -1247,10 +1301,29 @@ mod tests {
     }
 
     #[test]
+    fn history_bytes_are_capped() {
+        // 1024x1024 x 2 layers = 8MB per snapshot; 40 pushes would
+        // retain 320MB uncapped. The byte cap must bound it.
+        let mut doc = Document::new(1024, 1024, None);
+        doc.add_layer("L2");
+        for i in 0..40u8 {
+            doc.push_history("x");
+            doc.active_layer_mut().raster.set(0, 0, [i, 0, 0, 255]);
+        }
+        let one = 1024 * 1024 * 4 * 2;
+        assert!(
+            doc.history_bytes() <= HISTORY_CAP_BYTES + one,
+            "retained {} bytes",
+            doc.history_bytes()
+        );
+        assert!(doc.can_undo());
+    }
+
+    #[test]
     fn png_bytes_roundtrip() {
         let mut r = Raster::transparent(4, 3);
         r.set(1, 1, [10, 20, 30, 128]);
-        let bytes = encode_png(&r).unwrap();
+        let bytes = encode_png(r).unwrap();
         let back = decode_bytes(&bytes).unwrap();
         assert_eq!((back.w, back.h), (4, 3));
         let c = back.get(1, 1).unwrap();

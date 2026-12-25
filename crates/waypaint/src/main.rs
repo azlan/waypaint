@@ -192,6 +192,12 @@ pub struct App {
     /// re-applies the offset delta from it, so the drag is
     /// reversible until release commits).
     pub drag_orig: Option<(i32, i32)>,
+    /// Full-res surfaces cached at Move-Layer drag start: the
+    /// composite without the active layer, and the active layer
+    /// itself. Painted directly (offset by the drag delta) so
+    /// motion frames never recompute the composite.
+    pub drag_below: Option<cairo::ImageSurface>,
+    pub drag_surface: Option<cairo::ImageSurface>,
     pub dialog: Option<Dialog>,
     pub status_msg: String,
     pub dark_theme: bool,
@@ -301,6 +307,8 @@ impl App {
             selection: None,
             drag: None,
             drag_orig: None,
+            drag_below: None,
+            drag_surface: None,
             dialog: None,
             status_msg: String::new(),
             dark_theme: false,

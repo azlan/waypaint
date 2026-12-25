@@ -247,6 +247,52 @@ pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
 }
 
 /// Straight RGBA pixels -> premultiplied cairo ARgb32 surface.
+/// Composite colour at a canvas pixel, optionally skipping one
+/// layer index (`usize::MAX` = none). Opaque topmost (~the
+/// screenshot case) short-circuits the blend loop.
+fn composite_pixel(doc: &Document, x: i32, y: i32, skip: usize) -> Color {
+    for (i, layer) in doc.layers.iter().enumerate().rev() {
+        if i == skip || !layer.visible {
+            continue;
+        }
+        let (lx, ly) = (x - layer.ox, y - layer.oy);
+        if lx >= 0 && ly >= 0 && (lx as u32) < layer.raster.w && (ly as u32) < layer.raster.h {
+            let idx = (ly as usize * layer.raster.w as usize + lx as usize) * 4;
+            let c = &layer.raster.px[idx..idx + 4];
+            let a = if layer.opacity >= 1.0 {
+                c[3]
+            } else {
+                (c[3] as f64 * layer.opacity).round() as u8
+            };
+            if a == 255 {
+                return [c[0], c[1], c[2], 255];
+            }
+        }
+        break;
+    }
+    let mut acc: Color = TRANSPARENT;
+    for (i, layer) in doc.layers.iter().enumerate() {
+        if i == skip || !layer.visible {
+            continue;
+        }
+        let (lx, ly) = (x - layer.ox, y - layer.oy);
+        if lx < 0 || ly < 0 || (lx as u32) >= layer.raster.w || (ly as u32) >= layer.raster.h {
+            continue;
+        }
+        let idx = (ly as usize * layer.raster.w as usize + lx as usize) * 4;
+        let c = &layer.raster.px[idx..idx + 4];
+        let a = if layer.opacity >= 1.0 {
+            c[3]
+        } else {
+            (c[3] as f64 * layer.opacity).round() as u8
+        };
+        if a > 0 {
+            acc = blend_over(acc, [c[0], c[1], c[2], a]);
+        }
+    }
+    acc
+}
+
 fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
     let w = r.w.max(1) as i32;
     let h = r.h.max(1) as i32;
@@ -567,6 +613,28 @@ fn raster_to_thumb(r: &Raster) -> cairo::ImageSurface {
     surf
 }
 
+/// Paint a surface at (x, y) scaled by `zoom`, clipped to
+/// `clip` (the canvas viewport).
+fn paint_surface_clipped(
+    ctx: &cairo::Context,
+    surf: &cairo::ImageSurface,
+    clip: Rect,
+    x: f64,
+    y: f64,
+    zoom: f64,
+) {
+    let _ = ctx.save();
+    ctx.rectangle(clip.x, clip.y, clip.w, clip.h);
+    let _ = ctx.clip();
+    ctx.translate(x, y);
+    ctx.scale(zoom, zoom);
+    let pat = cairo::SurfacePattern::create(surf);
+    pat.set_filter(cairo::Filter::Nearest);
+    let _ = ctx.set_source(&pat);
+    let _ = ctx.paint();
+    let _ = ctx.restore();
+}
+
 fn panel_header(ui: &Ui, rect: Rect, text: &str) {
     ui.fill(
         Rect::new(rect.x, rect.y, rect.w, 24.0),
@@ -824,64 +892,7 @@ impl App {
                 let d: &mut [u8] = &mut data;
                 for y in y0..y1 {
                     for x in x0..x1 {
-                        // Fast path: if the topmost visible layer is
-                        // opaque here, it IS the composite pixel
-                        // (the common case: a screenshot layer).
-                        let mut acc: Option<Color> = None;
-                        for layer in self.doc.layers.iter().rev() {
-                            if !layer.visible {
-                                continue;
-                            }
-                            let (lx, ly) = (x - layer.ox, y - layer.oy);
-                            if lx >= 0
-                                && ly >= 0
-                                && (lx as u32) < layer.raster.w
-                                && (ly as u32) < layer.raster.h
-                            {
-                                let i = (ly as usize * layer.raster.w as usize + lx as usize) * 4;
-                                let c = &layer.raster.px[i..i + 4];
-                                let a = if layer.opacity >= 1.0 {
-                                    c[3]
-                                } else {
-                                    (c[3] as f64 * layer.opacity).round() as u8
-                                };
-                                if a == 255 {
-                                    acc = Some([c[0], c[1], c[2], 255]);
-                                }
-                            }
-                            break;
-                        }
-                        let acc = match acc {
-                            Some(c) => c,
-                            None => {
-                                let mut a2: Color = TRANSPARENT;
-                                for layer in &self.doc.layers {
-                                    if !layer.visible {
-                                        continue;
-                                    }
-                                    let (lx, ly) = (x - layer.ox, y - layer.oy);
-                                    if lx < 0
-                                        || ly < 0
-                                        || (lx as u32) >= layer.raster.w
-                                        || (ly as u32) >= layer.raster.h
-                                    {
-                                        continue;
-                                    }
-                                    let i =
-                                        (ly as usize * layer.raster.w as usize + lx as usize) * 4;
-                                    let c = &layer.raster.px[i..i + 4];
-                                    let a = if layer.opacity >= 1.0 {
-                                        c[3]
-                                    } else {
-                                        (c[3] as f64 * layer.opacity).round() as u8
-                                    };
-                                    if a > 0 {
-                                        a2 = blend_over(a2, [c[0], c[1], c[2], a]);
-                                    }
-                                }
-                                a2
-                            }
-                        };
+                        let acc = composite_pixel(&self.doc, x, y, usize::MAX);
                         let di = y as usize * stride + x as usize * 4;
                         if di + 3 < d.len() {
                             let a = acc[3] as u32;
@@ -1904,19 +1915,27 @@ impl App {
             let _ = ctx.restore();
         }
 
-        // Composite image.
-        if let Some(surf) = self.composite_surface.clone() {
-            let ctx = ui.ctx;
-            let _ = ctx.save();
-            ctx.rectangle(rect.x, rect.y, rect.w, rect.h);
-            let _ = ctx.clip();
-            ctx.translate(ox, oy);
-            ctx.scale(self.zoom, self.zoom);
-            let pat = cairo::SurfacePattern::create(&surf);
-            pat.set_filter(cairo::Filter::Nearest);
-            let _ = ctx.set_source(&pat);
-            let _ = ctx.paint();
-            let _ = ctx.restore();
+        // Composite image. During a Move Layer drag the doc is
+        // untouched (offset commits on release): paint the cached
+        // below-composite plus the active layer's own surface at
+        // the dragged offset instead of recomputing the composite
+        // over the whole canvas on every motion frame.
+        let move_drag = match self.drag {
+            Some(Drag::Move { start }) => match (&self.drag_below, &self.drag_surface) {
+                (Some(below), Some(active_surf)) => Some((start, below, active_surf)),
+                _ => None,
+            },
+            _ => None,
+        };
+        if let Some((start, below, active_surf)) = move_drag {
+            paint_surface_clipped(ui.ctx, below, rect, ox, oy, self.zoom);
+            let (cx_img, cy_img) = self.screen_to_img(ui.st.pointer.0, ui.st.pointer.1);
+            let layer = self.doc.active_layer();
+            let ax = ox + (layer.ox + (cx_img - start.0)) as f64 * self.zoom;
+            let ay = oy + (layer.oy + (cy_img - start.1)) as f64 * self.zoom;
+            paint_surface_clipped(ui.ctx, active_surf, rect, ax, ay, self.zoom);
+        } else if let Some(surf) = &self.composite_surface {
+            paint_surface_clipped(ui.ctx, surf, rect, ox, oy, self.zoom);
         }
         // Border + overlays below are clipped to the canvas rect:
         // a zoomed/panned image larger than the viewport must not
@@ -2087,6 +2106,12 @@ impl App {
                         (l.ox, l.oy)
                     });
                     self.drag = Some(Drag::Move { start: (ix, iy) });
+                    // One-off surface builds for direct-paint drag
+                    // rendering (see draw_canvas).
+                    self.drag_below = Some(raster_to_surface(
+                        &self.doc.composite_excluding(self.doc.active),
+                    ));
+                    self.drag_surface = Some(raster_to_surface(&self.doc.active_layer().raster));
                 }
             }
         }
@@ -2114,12 +2139,24 @@ impl App {
                     let r = IRect::span(start.0, start.1, ix, iy).clamp(self.doc.w, self.doc.h);
                     self.selection = if r.is_empty() { None } else { Some(r) };
                 }
+                Some(Drag::Move { .. }) => {
+                    // No doc mutation during the drag: draw_canvas
+                    // paints the cached drag surfaces at the pointer
+                    // delta; the offset commits on release below.
+                }
+                _ => {}
+            }
+        }
+
+        // Finish on release.
+        if ui.st.release.is_some() {
+            match self.drag.take() {
+                Some(Drag::Shape { start, cur }) => {
+                    self.commit_shape(start, cur);
+                }
                 Some(Drag::Move { start }) => {
-                    // Offset-only move (pixels retained verbatim,
-                    // including any overflow past the canvas);
-                    // dirty region = union of prev/new layer rects.
-                    let (dx, dy) = (ix - start.0, iy - start.1);
-                    if let Some((oox, ooy)) = self.drag_orig {
+                    if let Some((oox, ooy)) = self.drag_orig.take() {
+                        let (dx, dy) = (ix - start.0, iy - start.1);
                         let layer = self.doc.active_layer_mut();
                         let prev = layer.canvas_rect();
                         layer.ox = oox + dx;
@@ -2132,19 +2169,8 @@ impl App {
                         );
                         self.mark_region_dirty((ux0, uy0, ux1, uy1));
                     }
-                }
-                _ => {}
-            }
-        }
-
-        // Finish on release.
-        if ui.st.release.is_some() {
-            match self.drag.take() {
-                Some(Drag::Shape { start, cur }) => {
-                    self.commit_shape(start, cur);
-                }
-                Some(Drag::Move { .. }) => {
-                    self.drag_orig = None;
+                    self.drag_surface = None;
+                    self.drag_below = None;
                     self.status_msg = "Layer moved".into();
                 }
                 Some(Drag::Select { .. }) => {
@@ -2581,7 +2607,7 @@ impl App {
                     Some((0.93, 0.55, 0.13)),
                 ) {
                     actions.push(Action::PasteExpand {
-                        raster: raster.clone(),
+                        raster: std::mem::replace(raster, Raster::transparent(1, 1)),
                         placed: *placed,
                         src_w: *src_w,
                         src_h: *src_h,
@@ -2597,7 +2623,7 @@ impl App {
                     true,
                 ) {
                     actions.push(Action::PasteExpand {
-                        raster: raster.clone(),
+                        raster: std::mem::replace(raster, Raster::transparent(1, 1)),
                         placed: *placed,
                         src_w: *src_w,
                         src_h: *src_h,
@@ -3292,7 +3318,7 @@ impl App {
 
     fn save_to(&mut self, path: PathBuf) -> bool {
         let raster = self.doc.composite();
-        match waypaint_core::save_raster(&path, &raster) {
+        match waypaint_core::save_raster(&path, raster) {
             Ok(()) => {
                 self.doc.path = Some(path.clone());
                 self.doc.dirty = false;
@@ -3585,16 +3611,19 @@ impl App {
             }
             None => self.doc.composite(),
         };
-        match waypaint_core::encode_png(&raster) {
+        let (rw, rh) = (raster.w, raster.h);
+        match waypaint_core::encode_png(raster) {
             Ok(bytes) => {
                 // Cache for the own-clipboard paste shortcut (see
-                // clipboard_image in main.rs), even before/without
-                // publishing to the compositor.
-                self.clipboard_png = bytes.clone();
-                self.own_clipboard = true;
+                // clipboard_image in main.rs); publishing via
+                // set_clipboard_image also caches. Without a
+                // connection (tests) the cache still fills.
                 if let Some(qh) = self.qh_stored.clone() {
                     self.set_clipboard_image(&qh, bytes);
-                    self.status_msg = format!("Copied {}×{} image", raster.w, raster.h);
+                    self.status_msg = format!("Copied {rw}×{rh} image");
+                } else {
+                    self.clipboard_png = bytes;
+                    self.own_clipboard = true;
                 }
             }
             Err(e) => self.status_msg = format!("Copy failed: {e}"),
@@ -3624,7 +3653,8 @@ impl App {
                 // would overflow -- ask before expanding the canvas
                 // (the user can paste clipped instead, keeping the
                 // overflow pixels on the layer to move into view).
-                let (trimmed, _, _) = trim_transparent(&src);
+                let (src_w0, src_h0) = (src.w, src.h);
+                let (trimmed, _, _) = trim_transparent(src);
                 let placed = self.doc.placed_paste_rect(trimmed.w, trimmed.h);
                 let overflow = placed.x < 0
                     || placed.y < 0
@@ -3634,8 +3664,8 @@ impl App {
                     self.dialog = Some(Dialog::ExpandPaste {
                         raster: trimmed,
                         placed,
-                        src_w: src.w,
-                        src_h: src.h,
+                        src_w: src_w0,
+                        src_h: src_h0,
                     });
                     self.status_msg = "Pasted image is larger than the canvas".into();
                 } else {
@@ -3645,8 +3675,11 @@ impl App {
                         .paste_at(trimmed, placed.x, placed.y, "Pasted Layer");
                     self.selection = None;
                     self.mark_canvas_dirty();
-                    self.status_msg = if (tw, th) != (src.w, src.h) {
-                        format!("Pasted {tw}×{th} layer (trimmed from {}×{})", src.w, src.h)
+                    self.status_msg = if (tw, th) != (src_w0, src_h0) {
+                        format!(
+                            "Pasted {tw}×{th} layer (trimmed from {}×{})",
+                            src_w0, src_h0
+                        )
                     } else {
                         format!("Pasted {tw}×{th} layer")
                     };
@@ -3776,6 +3809,9 @@ impl App {
             KEY_Escape => {
                 self.selection = None;
                 self.drag = None;
+                self.drag_orig = None;
+                self.drag_surface = None;
+                self.drag_below = None;
             }
             KEY_Delete | KEY_BackSpace => self.clear_selection(),
             KEY_bracketleft => {
@@ -4276,9 +4312,15 @@ mod tests {
             worst = worst.max(ms);
             total += ms;
         }
+        let rss = std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.starts_with("VmRSS"))
+            .unwrap_or("VmRSS ?")
+            .to_string();
         eprintln!(
-            "BENCH 4k stroke: first={first_ms:.1}ms motion_avg={:.1}ms motion_worst={worst:.1}ms",
-            total / 8.0
+            "BENCH 4k stroke: first={first_ms:.1}ms motion_avg={:.1}ms motion_worst={worst:.1}ms history_bytes={} {}",
+            total / 8.0, app.doc.history_bytes(), rss
         );
     }
 
@@ -4331,8 +4373,10 @@ mod tests {
 
     #[test]
     fn move_layer_tool_moves_offset_and_undoes() {
-        // Photoshop model: moving a layer changes its offset,
-        // pixels are retained verbatim (even past the canvas).
+        // Photoshop model: moving a layer changes its offset on
+        // release (pixels retained verbatim); during the drag the
+        // doc offset is untouched and cached surfaces are painted
+        // at the pointer delta instead.
         let mut app = test_app();
         app.doc
             .active_layer_mut()
@@ -4341,18 +4385,14 @@ mod tests {
         app.set_tool(Tool::MoveLayer);
         let mut st = UiState::new();
         press(&mut app, &mut st, 130.0, 30.0); // grab at image (30,30)
+        assert!(app.drag_surface.is_some() && app.drag_below.is_some());
         motion(&mut app, &mut st, 140.0, 35.0); // delta (+10,+5)
         assert_eq!(
             (app.doc.active_layer().ox, app.doc.active_layer().oy),
-            (10, 5)
+            (0, 0),
+            "offset commits only on release"
         );
-        assert_eq!(
-            app.doc.active_layer().raster.get(20, 20),
-            Some([255, 0, 0, 255]),
-            "raster pixels unchanged (offset move)"
-        );
-        assert_eq!(app.doc.composite().get(30, 25), Some([255, 0, 0, 255]));
-        // Dragging back restores the start offset mid-drag.
+        // Dragging back to the start is also a no-op in the doc.
         motion(&mut app, &mut st, 130.0, 30.0);
         assert_eq!(
             (app.doc.active_layer().ox, app.doc.active_layer().oy),
@@ -4362,9 +4402,16 @@ mod tests {
         release(&mut app, &mut st, 140.0, 35.0);
         assert_eq!(
             (app.doc.active_layer().ox, app.doc.active_layer().oy),
-            (10, 5)
+            (10, 5),
+            "release commits the offset"
         );
-        assert!(app.drag_orig.is_none(), "drag snapshot cleared on release");
+        assert!(app.drag_orig.is_none() && app.drag_surface.is_none());
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some([255, 0, 0, 255]),
+            "raster pixels unchanged (offset move)"
+        );
+        assert_eq!(app.doc.composite().get(30, 25), Some([255, 0, 0, 255]));
         assert_eq!(
             app.doc.composite().get(5, 5),
             Some(TRANSPARENT),
@@ -4430,6 +4477,49 @@ mod tests {
         assert_eq!((app.doc.w, app.doc.h), (10, 10));
         assert_eq!(app.doc.layers.len(), 1, "cancelled paste adds no layer");
         assert!(app.dialog.is_none());
+    }
+
+    /// Perf probe (ignored): Move Layer drag frames on a 4K doc
+    /// with a full-screen opaque top layer.
+    #[test]
+    #[ignore = "bench: run with --ignored --nocapture"]
+    fn bench_4k_move() {
+        let mut app = test_app();
+        app.doc = Document::new(3840, 2160, Some(WHITE));
+        let top = app.doc.add_layer("Layer");
+        app.doc.layers[top].raster = Raster::new(3840, 2160, [10, 20, 30, 255]);
+        app.canvas_rect = Rect::new(104.0, 94.0, 1600.0, 900.0);
+        app.zoom = 0.4;
+        app.pan = (100.0, 50.0);
+        app.set_tool(Tool::MoveLayer);
+        let mut st = UiState::new();
+        let frame = |app: &mut App, st: &mut UiState| {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1760, 1040).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let rect = app.canvas_rect;
+            let mut ui = Ui::new(&ctx, st);
+            ui.begin_frame();
+            app.draw_canvas(&mut ui, rect);
+            ui.end_frame();
+        };
+        st.on_press(300.0, 300.0);
+        app.left_down = true;
+        frame(&mut app, &mut st);
+        let mut worst = 0f64;
+        let mut total = 0f64;
+        for i in 1..=8 {
+            st.on_move(300.0 + i as f64 * 8.0, 300.0 + i as f64 * 4.0);
+            let t = std::time::Instant::now();
+            frame(&mut app, &mut st);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            worst = worst.max(ms);
+            total += ms;
+        }
+        eprintln!(
+            "BENCH 4k move: motion_avg={:.1}ms motion_worst={worst:.1}ms layers={}",
+            total / 8.0,
+            app.doc.layers.len()
+        );
     }
 
     #[test]
