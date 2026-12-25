@@ -93,11 +93,36 @@ pub enum Pending {
 }
 
 pub enum Dialog {
-    New { w: String, h: String, bg: String },
-    Resize { w: String, h: String },
+    New {
+        w: String,
+        h: String,
+        bg: String,
+    },
+    Resize {
+        w: String,
+        h: String,
+    },
+    ColorPicker {
+        target_primary: bool,
+        alpha: u8,
+        h: f64,
+        s: f64,
+        v: f64,
+        hue_s: String,
+        sat_s: String,
+        val_s: String,
+        r_s: String,
+        g_s: String,
+        b_s: String,
+        hex_s: String,
+        dragging: bool,
+    },
     About,
     Message(String),
-    Confirm { text: String, pending: Pending },
+    Confirm {
+        text: String,
+        pending: Pending,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -146,6 +171,7 @@ enum Action {
     ZoomFit,
     ToggleDark,
     About,
+    OpenColorPicker,
     NewConfirm { w: String, h: String, bg: String },
     ResizeConfirm { w: String, h: String },
     // Carry the pending action: by the time actions run after the
@@ -222,7 +248,18 @@ fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
 /// dialogs: release-activated buttons make OK/Cancel feel laggy
 /// (the box only closes after press+release+frame). Draws the
 /// standard button face; `enabled` mirrors `Ui::button`'s shape.
-fn press_button(ui: &mut Ui, id: &str, r: Rect, label: &str, _enabled: bool) -> bool {
+fn press_button(ui: &mut Ui, id: &str, r: Rect, label: &str, enabled: bool) -> bool {
+    press_button_styled(ui, id, r, label, enabled, None)
+}
+
+fn press_button_styled(
+    ui: &mut Ui,
+    id: &str,
+    r: Rect,
+    label: &str,
+    _enabled: bool,
+    border: Option<waygui::Rgb>,
+) -> bool {
     let hit = ui.pressed(id, r);
     let bg = if ui.hovered(r) {
         ui.st.palette.button_hover
@@ -230,7 +267,11 @@ fn press_button(ui: &mut Ui, id: &str, r: Rect, label: &str, _enabled: bool) -> 
         ui.st.palette.button
     };
     ui.fill_rrect(r, 4.0, bg);
-    ui.stroke_rrect(r, 4.0, ui.st.palette.border, 1.0);
+    match border {
+        // GIMP-style default-button highlight (orange edge).
+        Some(c) => ui.stroke_rrect(r, 4.0, c, 2.0),
+        None => ui.stroke_rrect(r, 4.0, ui.st.palette.border, 1.0),
+    }
     let tw = ui.measure(label, FontKind::Sans, 13.0);
     ui.text(
         r.x + (r.w - tw) / 2.0,
@@ -275,6 +316,192 @@ fn wrap_lines(text: &str, max: usize) -> Vec<String> {
         out.push(String::new());
     }
     out
+}
+
+/// HSV (h: 0..360, s/v: 0..1) -> RGB floats 0..1.
+fn hsv_to_rgb(h: f64, s: f64, v: f64) -> (f64, f64, f64) {
+    let h = h.rem_euclid(360.0);
+    let c = v * s;
+    let x = c * (1.0 - ((h / 60.0) % 2.0 - 1.0).abs());
+    let m = v - c;
+    let (r, g, b) = if h < 60.0 {
+        (c, x, 0.0)
+    } else if h < 120.0 {
+        (x, c, 0.0)
+    } else if h < 180.0 {
+        (0.0, c, x)
+    } else if h < 240.0 {
+        (0.0, x, c)
+    } else if h < 300.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    (r + m, g + m, b + m)
+}
+
+fn hsv_to_color(h: f64, s: f64, v: f64, a: u8) -> Color {
+    let (r, g, b) = hsv_to_rgb(h, s, v);
+    [
+        (r * 255.0).round() as u8,
+        (g * 255.0).round() as u8,
+        (b * 255.0).round() as u8,
+        a,
+    ]
+}
+
+/// RGB8 -> HSV (h: 0..360, s/v: 0..1).
+fn rgb_to_hsv(c: Color) -> (f64, f64, f64) {
+    let (r, g, b) = (
+        c[0] as f64 / 255.0,
+        c[1] as f64 / 255.0,
+        c[2] as f64 / 255.0,
+    );
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let d = max - min;
+    let h = if d <= f64::EPSILON {
+        0.0
+    } else if max == r {
+        (60.0 * ((g - b) / d) + 360.0) % 360.0
+    } else if max == g {
+        60.0 * ((b - r) / d) + 120.0
+    } else {
+        60.0 * ((r - g) / d) + 240.0
+    };
+    let s = if max <= f64::EPSILON { 0.0 } else { d / max };
+    (h, s, max)
+}
+
+/// Refresh a picker dialog's field strings from (h, s, v), leaving
+/// the focused field's typed text alone.
+#[allow(clippy::too_many_arguments)]
+fn sync_picker_fields(
+    h: f64,
+    s: f64,
+    v: f64,
+    hue_s: &mut String,
+    sat_s: &mut String,
+    val_s: &mut String,
+    r_s: &mut String,
+    g_s: &mut String,
+    b_s: &mut String,
+    hex_s: &mut String,
+    focus: Option<&str>,
+) {
+    let c = hsv_to_color(h, s, v, 255);
+    if focus != Some("pk-hue") {
+        *hue_s = format!("{}", h.round() as i32);
+    }
+    if focus != Some("pk-sat") {
+        *sat_s = format!("{}", (s * 100.0).round() as i32);
+    }
+    if focus != Some("pk-val") {
+        *val_s = format!("{}", (v * 100.0).round() as i32);
+    }
+    if focus != Some("pk-r") {
+        *r_s = c[0].to_string();
+    }
+    if focus != Some("pk-g") {
+        *g_s = c[1].to_string();
+    }
+    if focus != Some("pk-b") {
+        *b_s = c[2].to_string();
+    }
+    if focus != Some("pk-hex") {
+        *hex_s = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+    }
+}
+
+/// Pointer position over the picker wheel: inside the HSV
+/// triangle it sets saturation/value (barycentric: weights are
+/// hue/white/black contributions, V = hue+white weights,
+/// S = hue/(hue+white)); elsewhere it sets hue from the angle
+/// around the centre.
+fn picker_pointer(
+    h: &mut f64,
+    s: &mut f64,
+    v: &mut f64,
+    cx: f64,
+    cy: f64,
+    tri: [(f64, f64); 3],
+    px: f64,
+    py: f64,
+) {
+    let (ax, ay) = tri[0];
+    let (bx, by) = tri[1];
+    let (cx2, cy2) = tri[2];
+    let den = (by - cy2) * (ax - cx2) + (cx2 - bx) * (ay - cy2);
+    if den.abs() > f64::EPSILON {
+        let wa = ((by - cy2) * (px - cx2) + (cx2 - bx) * (py - cy2)) / den;
+        let wb = ((cy2 - ay) * (px - cx2) + (ax - cx2) * (py - cy2)) / den;
+        let wc = 1.0 - wa - wb;
+        if wa >= -0.02 && wb >= -0.02 && wc >= -0.02 {
+            let hue_w = wb.clamp(0.0, 1.0);
+            let white_w = wc.clamp(0.0, 1.0);
+            let vv = (hue_w + white_w).clamp(0.0, 1.0);
+            *v = vv;
+            *s = if vv > 1e-6 {
+                (hue_w / vv).clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            return;
+        }
+    }
+    let (dx, dy) = (px - cx, py - cy);
+    if (dx * dx + dy * dy).sqrt() > 12.0 {
+        *h = (-dy).atan2(dx).to_degrees().rem_euclid(360.0);
+    }
+}
+
+/// Label + text field + up/down spinner triangles for one picker
+/// row. Returns (outcome, up_pressed, down_pressed); spinners are
+/// press-activated.
+fn picker_field(
+    ui: &mut Ui,
+    x: f64,
+    y: f64,
+    label: &str,
+    id: &str,
+    val: &mut String,
+) -> (FieldOutcome, bool, bool) {
+    ui.text(
+        x,
+        ui.line_top(Rect::new(x, y, 68.0, 24.0), 13.0),
+        label,
+        FontKind::Sans,
+        13.0,
+        ui.st.palette.text,
+    );
+    let out = ui.text_field(id, Rect::new(x + 72.0, y, 54.0, 24.0), val, true);
+    let sx = x + 130.0;
+    let (up_r, down_r) = (
+        Rect::new(sx, y, 16.0, 11.0),
+        Rect::new(sx, y + 13.0, 16.0, 11.0),
+    );
+    let up_hit = ui.pressed(&format!("{id}-up"), up_r);
+    let down_hit = ui.pressed(&format!("{id}-down"), down_r);
+    for (r, up) in [(up_r, true), (down_r, false)] {
+        ui.fill_rrect(r, 2.0, ui.st.palette.button);
+        ui.stroke_rrect(r, 2.0, ui.st.palette.border, 1.0);
+        let (cx, cy) = (r.x + r.w / 2.0, r.y + r.h / 2.0);
+        let c = ui.st.palette.text;
+        ui.ctx.set_source_rgb(c.0, c.1, c.2);
+        ui.ctx.new_path();
+        if up {
+            ui.ctx.move_to(cx - 4.0, cy + 2.0);
+            ui.ctx.line_to(cx + 4.0, cy + 2.0);
+            ui.ctx.line_to(cx, cy - 3.0);
+        } else {
+            ui.ctx.move_to(cx - 4.0, cy - 2.0);
+            ui.ctx.line_to(cx + 4.0, cy - 2.0);
+            ui.ctx.line_to(cx, cy + 3.0);
+        }
+        ui.ctx.close_path();
+        let _ = ui.ctx.fill();
+    }
+    (out, up_hit, down_hit)
 }
 
 fn panel_header(ui: &Ui, rect: Rect, text: &str) {
@@ -577,7 +804,7 @@ impl App {
                 &mut actions,
             );
             self.draw_tools_panel(&mut ui, tools_rect);
-            self.draw_right_panels(&mut ui, right_rect);
+            self.draw_right_panels(&mut ui, right_rect, &mut actions);
             self.draw_canvas(&mut ui, canvas_rect);
             self.draw_status_bar(&mut ui, Rect::new(0.0, status_y, w, STATUS_H), title_h);
 
@@ -847,7 +1074,7 @@ impl App {
         }
     }
 
-    fn draw_right_panels(&mut self, ui: &mut Ui, rect: Rect) {
+    fn draw_right_panels(&mut self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
         ui.fill(rect, ui.st.palette.panel);
         ui.ctx.set_source_rgb(
             ui.st.palette.border.0,
@@ -873,12 +1100,12 @@ impl App {
             rect.w,
             (history_rect.y - (rect.y + colors_rect.h)).max(0.0),
         );
-        self.draw_colors_panel(ui, colors_rect);
+        self.draw_colors_panel(ui, colors_rect, actions);
         self.draw_layers_panel(ui, layers_rect);
         self.draw_history_panel(ui, history_rect);
     }
 
-    fn draw_colors_panel(&mut self, ui: &mut Ui, rect: Rect) {
+    fn draw_colors_panel(&mut self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
         panel_header(ui, rect, "Colors");
         let _ = ui.ctx.save();
         ui.ctx.rectangle(rect.x, rect.y, rect.w, rect.h);
@@ -947,6 +1174,14 @@ impl App {
             true,
         ) {
             std::mem::swap(&mut self.primary, &mut self.secondary);
+        }
+        if ui.tool_button(
+            "colors-pick",
+            Rect::new(x + 136.0, ys + 20.0, 48.0, 24.0),
+            "Pick",
+            true,
+        ) {
+            actions.push(Action::OpenColorPicker);
         }
 
         // Hex + RGBA fields for the targeted colour.
@@ -1912,6 +2147,359 @@ impl App {
         actions: &mut Vec<Action>,
     ) -> bool {
         match dlg {
+            Dialog::ColorPicker {
+                target_primary,
+                alpha,
+                h,
+                s,
+                v,
+                hue_s,
+                sat_s,
+                val_s,
+                r_s,
+                g_s,
+                b_s,
+                hex_s,
+                dragging,
+            } => {
+                let (content, mut close) = ui.dialog(win, "Pick a Color", 440.0, 356.0);
+                let cx = content.x + 104.0;
+                let cy = content.y + 104.0;
+                let r_out = 84.0;
+                let r_in = 66.0;
+                // HSV triangle: left vertex black (V=0), top-right
+                // the pure hue (S=1, V=1), bottom-right white (S=0).
+                let tri = [
+                    (cx - 58.0, cy),
+                    (cx + 42.0, cy - 52.0),
+                    (cx + 42.0, cy + 52.0),
+                ];
+
+                // Wheel/triangle pointer (drag).
+                let (px, py) = ui.st.pointer;
+                let wheel_rect = Rect::new(cx - 92.0, cy - 92.0, 184.0, 184.0);
+                if ui.st.press.is_some_and(|(x, y)| wheel_rect.contains(x, y))
+                    && !ui.st.press_claimed
+                {
+                    *dragging = true;
+                }
+                if *dragging {
+                    if ui.st.release.is_some() {
+                        *dragging = false;
+                    } else if self.left_down {
+                        picker_pointer(h, s, v, cx, cy, tri, px, py);
+                    }
+                }
+                sync_picker_fields(
+                    *h,
+                    *s,
+                    *v,
+                    hue_s,
+                    sat_s,
+                    val_s,
+                    r_s,
+                    g_s,
+                    b_s,
+                    hex_s,
+                    ui.st.focus.as_deref(),
+                );
+
+                let ctx = ui.ctx;
+                // Dashed bounding box (like the GIMP picker).
+                let _ = ctx.save();
+                ctx.set_dash(&[3.0, 3.0], 0.0);
+                ctx.set_source_rgb(
+                    ui.st.palette.border_strong.0,
+                    ui.st.palette.border_strong.1,
+                    ui.st.palette.border_strong.2,
+                );
+                ctx.set_line_width(1.0);
+                ctx.rectangle(wheel_rect.x, wheel_rect.y, wheel_rect.w, wheel_rect.h);
+                let _ = ctx.stroke();
+                let _ = ctx.restore();
+
+                // Hue ring: 180 annular sectors.
+                for d in 0..180 {
+                    let hd = d as f64 * 2.0;
+                    let col = hsv_to_color(hd + 1.0, 1.0, 1.0, 255);
+                    ctx.set_source_rgb(
+                        col[0] as f64 / 255.0,
+                        col[1] as f64 / 255.0,
+                        col[2] as f64 / 255.0,
+                    );
+                    let (a0, a1) = (-(hd + 2.0).to_radians(), -hd.to_radians());
+                    ctx.new_path();
+                    ctx.arc(cx, cy, r_out, a0, a1);
+                    ctx.arc_negative(cx, cy, r_in, a1, a0);
+                    ctx.close_path();
+                    let _ = ctx.fill();
+                }
+                // Ring marker (tick at the current hue).
+                let ang = h.to_radians();
+                let (ca, sa) = (ang.cos(), ang.sin());
+                ctx.set_source_rgb(0.0, 0.0, 0.0);
+                ctx.set_line_width(2.0);
+                ctx.new_path();
+                ctx.move_to(cx + (r_in + 3.0) * ca, cy - (r_in + 3.0) * sa);
+                ctx.line_to(cx + (r_out - 3.0) * ca, cy - (r_out - 3.0) * sa);
+                let _ = ctx.stroke();
+
+                // HSV triangle, subdivided solid fills (colour at
+                // each centroid from its barycentric weights).
+                let hue_rgb = hsv_to_rgb(*h, 1.0, 1.0);
+                let n = 32i32;
+                let pt = |i: i32, j: i32| -> (f64, f64) {
+                    (
+                        tri[0].0
+                            + (tri[1].0 - tri[0].0) * i as f64 / n as f64
+                            + (tri[2].0 - tri[0].0) * j as f64 / n as f64,
+                        tri[0].1
+                            + (tri[1].1 - tri[0].1) * i as f64 / n as f64
+                            + (tri[2].1 - tri[0].1) * j as f64 / n as f64,
+                    )
+                };
+                let wgt = |i: i32, j: i32| -> (f64, f64, f64) {
+                    // (black, hue, white) weights at grid point (i,j)
+                    let nn = n as f64;
+                    (1.0 - (i + j) as f64 / nn, i as f64 / nn, j as f64 / nn)
+                };
+                let tri_fill = |ctx: &cairo::Context, pts: [(i32, i32); 3]| {
+                    let (mut wb, mut wh, mut ww) = (0.0, 0.0, 0.0);
+                    for (i, j) in pts {
+                        let (b, hh, w) = wgt(i, j);
+                        wb += b / 3.0;
+                        wh += hh / 3.0;
+                        ww += w / 3.0;
+                    }
+                    let _ = wb; // black weight contributes nothing
+                    ctx.set_source_rgb(
+                        wh * hue_rgb.0 + ww,
+                        wh * hue_rgb.1 + ww,
+                        wh * hue_rgb.2 + ww,
+                    );
+                    ctx.new_path();
+                    let (x0, y0) = pt(pts[0].0, pts[0].1);
+                    ctx.move_to(x0, y0);
+                    for (i, j) in [pts[1], pts[2]] {
+                        let (x, y) = pt(i, j);
+                        ctx.line_to(x, y);
+                    }
+                    ctx.close_path();
+                    let _ = ctx.fill();
+                };
+                let _ = ctx.save();
+                ctx.new_path();
+                ctx.move_to(tri[0].0, tri[0].1);
+                ctx.line_to(tri[1].0, tri[1].1);
+                ctx.line_to(tri[2].0, tri[2].1);
+                ctx.close_path();
+                let _ = ctx.clip();
+                for i in 0..n {
+                    for j in 0..(n - i) {
+                        tri_fill(ctx, [(i, j), (i + 1, j), (i, j + 1)]);
+                        if i + j + 1 < n {
+                            tri_fill(ctx, [(i + 1, j), (i + 1, j + 1), (i, j + 1)]);
+                        }
+                    }
+                }
+                let _ = ctx.restore();
+                ctx.new_path();
+                ctx.move_to(tri[0].0, tri[0].1);
+                ctx.line_to(tri[1].0, tri[1].1);
+                ctx.line_to(tri[2].0, tri[2].1);
+                ctx.close_path();
+                ctx.set_source_rgb(
+                    ui.st.palette.border_strong.0,
+                    ui.st.palette.border_strong.1,
+                    ui.st.palette.border_strong.2,
+                );
+                ctx.set_line_width(1.0);
+                let _ = ctx.stroke();
+                // Triangle marker at the current (S, V).
+                let (hue_w, white_w, black_w) = (*s * *v, *v * (1.0 - *s), 1.0 - *v);
+                let (mx, my) = (
+                    hue_w * tri[1].0 + white_w * tri[2].0 + black_w * tri[0].0,
+                    hue_w * tri[1].1 + white_w * tri[2].1 + black_w * tri[0].1,
+                );
+                ctx.new_path();
+                ctx.arc(mx, my, 5.0, 0.0, std::f64::consts::TAU);
+                ctx.set_source_rgb(1.0, 1.0, 1.0);
+                let _ = ctx.fill();
+                ctx.new_path();
+                ctx.arc(mx, my, 5.0, 0.0, std::f64::consts::TAU);
+                ctx.set_source_rgb(0.0, 0.0, 0.0);
+                ctx.set_line_width(1.5);
+                let _ = ctx.stroke();
+
+                // Preview swatch + eyedropper (picks from canvas).
+                let cur_col = hsv_to_color(*h, *s, *v, *alpha);
+                let preview = Rect::new(content.x + 8.0, cy + 100.0, 148.0, 30.0);
+                ui.fill_rgba(
+                    preview,
+                    (
+                        cur_col[0] as f64 / 255.0,
+                        cur_col[1] as f64 / 255.0,
+                        cur_col[2] as f64 / 255.0,
+                        cur_col[3] as f64 / 255.0,
+                    ),
+                );
+                ui.stroke_rrect(preview, 3.0, ui.st.palette.border_strong, 1.0);
+                let eye = Rect::new(content.x + 162.0, cy + 100.0, 34.0, 30.0);
+                ui.fill_rrect(eye, 3.0, ui.st.palette.button);
+                ui.stroke_rrect(eye, 3.0, ui.st.palette.border, 1.0);
+                draw_tool_glyph(ui, Tool::Picker, eye.inset(4.0), ui.st.palette.text);
+                if ui.pressed("pk-eyedrop", eye) {
+                    self.set_tool(Tool::Picker);
+                    close = true;
+                }
+
+                // Right-hand fields.
+                let fx0 = content.x + 212.0;
+                let mut yy = content.y + 8.0;
+                macro_rules! prow {
+                    ($label:expr, $id:expr, $val:expr) => {{
+                        let r = picker_field(ui, fx0, yy, $label, $id, $val);
+                        yy += 34.0;
+                        r
+                    }};
+                }
+                let (out, up, down) = prow!("Hue:", "pk-hue", &mut *hue_s);
+                if matches!(out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+                    if let Ok(val) = hue_s.trim().parse::<f64>() {
+                        *h = val.clamp(0.0, 360.0);
+                    }
+                }
+                if up {
+                    *h = (*h + 1.0) % 360.0;
+                }
+                if down {
+                    *h = (*h + 359.0) % 360.0;
+                }
+                let (out, up, down) = prow!("Saturation:", "pk-sat", &mut *sat_s);
+                if matches!(out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+                    if let Ok(val) = sat_s.trim().parse::<f64>() {
+                        *s = (val / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+                if up {
+                    *s = (*s + 0.01).min(1.0);
+                }
+                if down {
+                    *s = (*s - 0.01).max(0.0);
+                }
+                let (out, up, down) = prow!("Value:", "pk-val", &mut *val_s);
+                if matches!(out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+                    if let Ok(val) = val_s.trim().parse::<f64>() {
+                        *v = (val / 100.0).clamp(0.0, 1.0);
+                    }
+                }
+                if up {
+                    *v = (*v + 0.01).min(1.0);
+                }
+                if down {
+                    *v = (*v - 0.01).max(0.0);
+                }
+                ui.hline(fx0, content.right(), yy + 2.0, ui.st.palette.border);
+                yy += 14.0;
+                let rgb_rows = [
+                    ("Red:", "pk-r", &mut *r_s, 0usize),
+                    ("Green:", "pk-g", &mut *g_s, 1usize),
+                    ("Blue:", "pk-b", &mut *b_s, 2usize),
+                ];
+                for (label, id, val, ch) in rgb_rows {
+                    let (out, up, down) = prow!(label, id, val);
+                    let cur8 = hsv_to_color(*h, *s, *v, 255);
+                    let mut rgb = [cur8[0], cur8[1], cur8[2], 255];
+                    if matches!(out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+                        if let Ok(parsed) = val.trim().parse::<f64>() {
+                            rgb[ch] = parsed.clamp(0.0, 255.0).round() as u8;
+                        }
+                    }
+                    if up {
+                        rgb[ch] = rgb[ch].saturating_add(1);
+                    }
+                    if down {
+                        rgb[ch] = rgb[ch].saturating_sub(1);
+                    }
+                    if (up || down)
+                        || matches!(out, FieldOutcome::Changed | FieldOutcome::Submitted)
+                    {
+                        let (nh, ns, nv) = rgb_to_hsv(rgb);
+                        *h = nh;
+                        *s = ns;
+                        *v = nv;
+                    }
+                    let _ = val;
+                }
+                ui.hline(fx0, content.right(), yy + 2.0, ui.st.palette.border);
+                yy += 14.0;
+                ui.text(
+                    fx0,
+                    ui.line_top(Rect::new(fx0, yy, 70.0, 24.0), 13.0),
+                    "Color name:",
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                let hex_out = ui.text_field(
+                    "pk-hex",
+                    Rect::new(fx0 + 72.0, yy, 118.0, 24.0),
+                    &mut *hex_s,
+                    true,
+                );
+                if matches!(hex_out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+                    let t = hex_s.trim().trim_start_matches('#');
+                    if t.len() == 6 {
+                        if let Ok(parsed) = u32::from_str_radix(t, 16) {
+                            let rgb =
+                                [(parsed >> 16) as u8, (parsed >> 8) as u8, parsed as u8, 255];
+                            let (nh, ns, nv) = rgb_to_hsv(rgb);
+                            *h = nh;
+                            *s = ns;
+                            *v = nv;
+                        }
+                    }
+                }
+                sync_picker_fields(
+                    *h,
+                    *s,
+                    *v,
+                    hue_s,
+                    sat_s,
+                    val_s,
+                    r_s,
+                    g_s,
+                    b_s,
+                    hex_s,
+                    ui.st.focus.as_deref(),
+                );
+
+                let by2 = content.bottom() - 38.0;
+                if press_button(
+                    ui,
+                    "pk-cancel",
+                    Rect::new(content.right() - 176.0, by2, 84.0, 30.0),
+                    "Cancel",
+                    true,
+                ) {
+                    close = true;
+                }
+                if press_button_styled(
+                    ui,
+                    "pk-ok",
+                    Rect::new(content.right() - 88.0, by2, 80.0, 30.0),
+                    "OK",
+                    true,
+                    Some((0.93, 0.55, 0.13)),
+                ) {
+                    let c = hsv_to_color(*h, *s, *v, *alpha);
+                    self.color_target_primary = *target_primary;
+                    self.set_active_color(c);
+                    self.sync_color_fields();
+                    close = true;
+                }
+                !close
+            }
             Dialog::New { w: ws, h: hs, bg } => {
                 let (content, x_clicked) = ui.dialog(win, "New Image", 340.0, 216.0);
                 let mut y = content.y + 4.0;
@@ -2375,6 +2963,38 @@ impl App {
             }
             Action::About => {
                 self.dialog = Some(Dialog::About);
+            }
+            Action::OpenColorPicker => {
+                let c = self.active_color();
+                let (h, s, v) = rgb_to_hsv(c);
+                let (mut hue_s, mut sat_s, mut val_s, mut r_s, mut g_s, mut b_s, mut hex_s) = (
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                    String::new(),
+                );
+                sync_picker_fields(
+                    h, s, v, &mut hue_s, &mut sat_s, &mut val_s, &mut r_s, &mut g_s, &mut b_s,
+                    &mut hex_s, None,
+                );
+                self.dialog = Some(Dialog::ColorPicker {
+                    target_primary: self.color_target_primary,
+                    alpha: c[3],
+                    h,
+                    s,
+                    v,
+                    hue_s,
+                    sat_s,
+                    val_s,
+                    r_s,
+                    g_s,
+                    b_s,
+                    hex_s,
+                    dragging: false,
+                });
             }
             Action::NewConfirm { w, h, bg } => {
                 let nw = w.trim().parse::<u32>().unwrap_or(800).clamp(1, 8192);
@@ -3083,5 +3703,120 @@ mod tests {
         assert!(app.running, "Cancel aborts the exit");
         assert!(app.dialog.is_none(), "dialog closed");
         assert!(app.doc.dirty, "changes intact");
+    }
+
+    fn picker_dialog(h: f64, s: f64, v: f64) -> Dialog {
+        let (mut hue_s, mut sat_s, mut val_s, mut r_s, mut g_s, mut b_s, mut hex_s) = (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+        );
+        sync_picker_fields(
+            h, s, v, &mut hue_s, &mut sat_s, &mut val_s, &mut r_s, &mut g_s, &mut b_s, &mut hex_s,
+            None,
+        );
+        Dialog::ColorPicker {
+            target_primary: true,
+            alpha: 255,
+            h,
+            s,
+            v,
+            hue_s,
+            sat_s,
+            val_s,
+            r_s,
+            g_s,
+            b_s,
+            hex_s,
+            dragging: false,
+        }
+    }
+
+    fn release_frame(app: &mut App, x: f64, y: f64) {
+        app.ui.on_release(x, y);
+        app.left_down = false;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+    }
+
+    // Picker dialog 440x356 centred in 800x600: panel (180,122),
+    // content right=608, bottom=466; wheel centre (296,264).
+    // OK centre (560,443), Cancel centre (474,443).
+
+    #[test]
+    fn hsv_conversions_roundtrip() {
+        assert_eq!(rgb_to_hsv([255, 0, 0, 255]), (0.0, 1.0, 1.0));
+        assert_eq!(rgb_to_hsv([0, 255, 0, 255]), (120.0, 1.0, 1.0));
+        assert_eq!(rgb_to_hsv([0, 0, 255, 255]), (240.0, 1.0, 1.0));
+        assert_eq!(rgb_to_hsv([255, 255, 255, 255]), (0.0, 0.0, 1.0));
+        assert_eq!(rgb_to_hsv([0, 0, 0, 255]), (0.0, 0.0, 0.0));
+        assert_eq!(hsv_to_color(53.0, 0.69, 0.99, 255), [252, 232, 78, 255]);
+        let c = [252u8, 233, 79, 255];
+        let (h, s, v) = rgb_to_hsv(c);
+        let back = hsv_to_color(h, s, v, 255);
+        for i in 0..3 {
+            assert!(
+                (back[i] as i32 - c[i] as i32).abs() <= 1,
+                "roundtrip channel {i}: {back:?} vs {c:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn picker_ok_applies_and_cancel_keeps() {
+        let mut app = test_app();
+        app.dialog = Some(picker_dialog(120.0, 1.0, 1.0));
+        press_only(&mut app, 560.0, 443.0);
+        assert_eq!(app.primary, [0, 255, 0, 255], "OK applies green");
+        assert!(app.dialog.is_none());
+
+        let mut app = test_app();
+        app.dialog = Some(picker_dialog(120.0, 1.0, 1.0));
+        press_only(&mut app, 474.0, 443.0);
+        assert_eq!(app.primary, [0, 0, 0, 255], "Cancel keeps black");
+        assert!(app.dialog.is_none());
+    }
+
+    #[test]
+    fn picker_ring_press_sets_hue() {
+        let mut app = test_app();
+        app.dialog = Some(picker_dialog(0.0, 0.0, 0.0));
+        // Hue 240 (blue) on the ring at radius 75 from (296,264).
+        press_only(&mut app, 258.5, 329.0);
+        release_frame(&mut app, 258.5, 329.0);
+        // Saturation/value were black; pressing the pure-hue vertex
+        // is covered separately. Here hue alone with s/v still 0
+        // stays black, so also drag the triangle vertex first is
+        // not needed: ring press sets hue, then OK on black stays
+        // black. Instead verify via opening state s=v=1 below.
+        press_only(&mut app, 560.0, 443.0);
+        assert_eq!(app.primary, [0, 0, 0, 255]);
+
+        let mut app = test_app();
+        app.dialog = Some(picker_dialog(0.0, 1.0, 1.0));
+        press_only(&mut app, 258.5, 329.0);
+        release_frame(&mut app, 258.5, 329.0);
+        press_only(&mut app, 560.0, 443.0);
+        assert_eq!(app.primary, [0, 0, 255, 255], "ring press set hue 240");
+    }
+
+    #[test]
+    fn picker_triangle_press_sets_saturation_value() {
+        let mut app = test_app();
+        app.dialog = Some(picker_dialog(0.0, 0.0, 0.0));
+        // Pure-hue vertex (top-right of the triangle): (338,212).
+        press_only(&mut app, 338.0, 212.0);
+        release_frame(&mut app, 338.0, 212.0);
+        press_only(&mut app, 560.0, 443.0);
+        assert_eq!(
+            app.primary,
+            [255, 0, 0, 255],
+            "vertex press gave S=V=1 at hue 0"
+        );
     }
 }
