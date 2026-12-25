@@ -3125,8 +3125,27 @@ impl App {
             self.mark_dirty();
             return;
         };
+        // Clipboard images arrive in physical pixels: a Spectacle
+        // screenshot on a 200%-scaled display is 3840x2160 for a
+        // 1920x1080 logical screen. Scale external pastes down by
+        // the output scale so they land at logical size; our own
+        // copied images keep their exact pixels (round-trip).
+        let own = self.data_offer.as_ref().is_some_and(|(_, _, own)| *own);
         match waypaint_core::decode_bytes(&bytes) {
-            Ok(src) => {
+            Ok(raw) => {
+                let scale_note = if !own && self.scale > 1 && (raw.w > 1 || raw.h > 1) {
+                    format!(
+                        " (scaled from {}×{} physical px at {}×)",
+                        raw.w, raw.h, self.scale
+                    )
+                } else {
+                    String::new()
+                };
+                let src = if !own && self.scale > 1 {
+                    raw.downscaled(self.scale as u32)
+                } else {
+                    raw
+                };
                 let (pw, ph) = (src.w, src.h);
                 let (ow, oh) = (self.doc.w, self.doc.h);
                 // Centre the paste; Document::paste grows the
@@ -3140,11 +3159,11 @@ impl App {
                 if self.doc.w != ow || self.doc.h != oh {
                     self.fit_to_window();
                     self.status_msg = format!(
-                        "Pasted {pw}×{ph}: canvas expanded {ow}×{oh} -> {}×{}",
+                        "Pasted {pw}×{ph}{scale_note}: canvas expanded {ow}×{oh} -> {}×{}",
                         self.doc.w, self.doc.h
                     );
                 } else {
-                    self.status_msg = format!("Pasted {pw}×{ph}");
+                    self.status_msg = format!("Pasted {pw}×{ph}{scale_note}");
                 }
             }
             Err(e) => {

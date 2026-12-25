@@ -59,7 +59,7 @@ impl IRect {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone, PartialEq, Debug)]
 pub struct Raster {
     pub w: u32,
     pub h: u32,
@@ -156,6 +156,43 @@ impl Raster {
                     if let Some(c) = self.get(x, y) {
                         out.set(dx, dy, c);
                     }
+                }
+            }
+        }
+        out
+    }
+
+    /// Box-average downscale by an integer `factor` (1 = clone;
+    /// edge blocks may be partial). Used for clipboard pastes:
+    /// screenshots arrive in physical pixels (2× at 200% display
+    /// scaling) while the canvas the user works in is logical.
+    pub fn downscaled(&self, factor: u32) -> Raster {
+        if factor <= 1 {
+            return self.clone();
+        }
+        let nw = ((self.w + factor - 1) / factor).max(1);
+        let nh = ((self.h + factor - 1) / factor).max(1);
+        let mut out = Raster::transparent(nw, nh);
+        for oy in 0..nh {
+            for ox in 0..nw {
+                let (mut r, mut g, mut b, mut a, mut n) = (0u32, 0u32, 0u32, 0u32, 0u32);
+                for sy in oy * factor..((oy + 1) * factor).min(self.h) {
+                    for sx in ox * factor..((ox + 1) * factor).min(self.w) {
+                        if let Some(c) = self.get(sx as i32, sy as i32) {
+                            r += c[0] as u32;
+                            g += c[1] as u32;
+                            b += c[2] as u32;
+                            a += c[3] as u32;
+                            n += 1;
+                        }
+                    }
+                }
+                if n > 0 {
+                    out.set(
+                        ox as i32,
+                        oy as i32,
+                        [(r / n) as u8, (g / n) as u8, (b / n) as u8, (a / n) as u8],
+                    );
                 }
             }
         }
@@ -969,6 +1006,40 @@ mod tests {
         assert_eq!(doc.active_layer().raster.get(1, 2), Some([255, 0, 0, 255]));
         doc.flip_vertical();
         assert_eq!(doc.active_layer().raster.get(1, 0), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn downscale_by_two_averages_blocks() {
+        // 4x2 -> 2x1 at factor 2: each output averages a 2x2 block.
+        let mut r = Raster::transparent(4, 2);
+        let vals = [
+            [0u8, 10, 20, 255],
+            [100, 10, 20, 255],
+            [200, 30, 40, 255],
+            [50, 30, 40, 255],
+            [0, 110, 20, 255],
+            [100, 110, 20, 255],
+            [200, 130, 40, 255],
+            [50, 130, 40, 255],
+        ];
+        for (i, c) in vals.iter().enumerate() {
+            r.set((i % 4) as i32, (i / 4) as i32, *c);
+        }
+        let d = r.downscaled(2);
+        assert_eq!((d.w, d.h), (2, 1));
+        assert_eq!(d.get(0, 0), Some([50, 60, 20, 255]));
+        assert_eq!(d.get(1, 0), Some([125, 80, 40, 255]));
+        // Factor 1 is the identity.
+        assert_eq!(r.downscaled(1), r);
+        // Odd widths: 3x1 -> 2x1, last block is the single pixel.
+        let mut r3 = Raster::transparent(3, 1);
+        r3.set(0, 0, [0, 0, 0, 255]);
+        r3.set(1, 0, [100, 100, 100, 255]);
+        r3.set(2, 0, [200, 200, 200, 255]);
+        let d3 = r3.downscaled(2);
+        assert_eq!((d3.w, d3.h), (2, 1));
+        assert_eq!(d3.get(0, 0), Some([50, 50, 50, 255]));
+        assert_eq!(d3.get(1, 0), Some([200, 200, 200, 255]));
     }
 
     #[test]
