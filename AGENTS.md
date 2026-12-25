@@ -58,10 +58,12 @@ release. Shapes/select preview in the frontend, commit at release.
   image/png (Copy) or text (text-field cut/copy queues
   `clipboard_out`). Image paste prefers image/png, then
   jpeg/bmp/webp/gif; reads block briefly in the event handler
-  (bounded poll loop like waypad's text receive). External
-  pastes are box-downscaled by the wl_output scale (a Spectacle
-  screenshot at 200% is physical pixels, 2x the logical screen);
-  our own copied images are exempt (exact round-trip).
+  (bounded poll loop like waypad's text receive). Pastes keep
+  full physical resolution (a Spectacle screenshot at 200% is
+  2x logical pixels — resampling it into the document blurs
+  text); a paste that expands the canvas switches the view to
+  device-pixel zoom (1 image px = 1 device px, nearest) so
+  screenshots render pixel-perfect.
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 

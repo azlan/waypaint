@@ -572,19 +572,24 @@ impl App {
         );
     }
 
-    /// 100% zoom with the image centred in the canvas viewport
+    /// Centre the image in the canvas viewport at `zoom`
     /// (pan goes negative when the image is larger than the view).
-    fn zoom_100_centered(&mut self) {
-        self.zoom = 1.0;
+    fn center_view(&mut self, zoom: f64) {
+        self.zoom = zoom.clamp(0.01, 64.0);
         let r = self.canvas_rect;
         if r.w > 0.0 && r.h > 0.0 {
             self.pan = (
-                (r.w - self.doc.w as f64) / 2.0,
-                (r.h - self.doc.h as f64) / 2.0,
+                (r.w - self.doc.w as f64 * self.zoom) / 2.0,
+                (r.h - self.doc.h as f64 * self.zoom) / 2.0,
             );
         } else {
             self.pan = (0.0, 0.0);
         }
+    }
+
+    /// 100% zoom with the image centred in the canvas viewport.
+    fn zoom_100_centered(&mut self) {
+        self.center_view(1.0);
     }
 
     fn img_origin(&self) -> (f64, f64) {
@@ -3125,27 +3130,14 @@ impl App {
             self.mark_dirty();
             return;
         };
-        // Clipboard images arrive in physical pixels: a Spectacle
-        // screenshot on a 200%-scaled display is 3840x2160 for a
-        // 1920x1080 logical screen. Scale external pastes down by
-        // the output scale so they land at logical size; our own
-        // copied images keep their exact pixels (round-trip).
-        let own = self.data_offer.as_ref().is_some_and(|(_, _, own)| *own);
         match waypaint_core::decode_bytes(&bytes) {
-            Ok(raw) => {
-                let scale_note = if !own && self.scale > 1 && (raw.w > 1 || raw.h > 1) {
-                    format!(
-                        " (scaled from {}×{} physical px at {}×)",
-                        raw.w, raw.h, self.scale
-                    )
-                } else {
-                    String::new()
-                };
-                let src = if !own && self.scale > 1 {
-                    raw.downscaled(self.scale as u32)
-                } else {
-                    raw
-                };
+            Ok(src) => {
+                // Keep the pasted pixels at full resolution: a
+                // Spectacle screenshot at 200% display scaling is
+                // physical pixels (2x logical), but resampling it
+                // into the document destroys text sharpness. A
+                // canvas-expanding paste switches to device-pixel
+                // zoom instead (below).
                 let (pw, ph) = (src.w, src.h);
                 let (ow, oh) = (self.doc.w, self.doc.h);
                 // Centre the paste; Document::paste grows the
@@ -3157,13 +3149,20 @@ impl App {
                 self.selection = None;
                 self.mark_canvas_dirty();
                 if self.doc.w != ow || self.doc.h != oh {
-                    self.fit_to_window();
+                    // Pixel-perfect view for screenshots: 1 image
+                    // pixel = 1 device pixel (zoom 1/scale; at 200%
+                    // scaling that is logical zoom 50%). Nearest
+                    // filtering (draw_canvas) then reproduces the
+                    // captured pixels exactly. Zoom to Fit shows
+                    // the whole thing (resampled) if preferred.
+                    let device_zoom = 1.0 / self.scale.max(1) as f64;
+                    self.center_view(device_zoom);
                     self.status_msg = format!(
-                        "Pasted {pw}×{ph}{scale_note}: canvas expanded {ow}×{oh} -> {}×{}",
+                        "Pasted {pw}×{ph}: canvas expanded {ow}×{oh} -> {}×{} (device-pixel zoom)",
                         self.doc.w, self.doc.h
                     );
                 } else {
-                    self.status_msg = format!("Pasted {pw}×{ph}{scale_note}");
+                    self.status_msg = format!("Pasted {pw}×{ph}");
                 }
             }
             Err(e) => {
@@ -3643,6 +3642,18 @@ mod tests {
             (100, 80),
             "disabled Crop does nothing"
         );
+    }
+
+    #[test]
+    fn device_pixel_zoom_centers_at_inverse_scale() {
+        // At 200% output scale, device-pixel-perfect zoom is 0.5:
+        // one image pixel maps to exactly one device pixel.
+        let mut app = test_app();
+        app.scale = 2;
+        app.center_view(1.0 / app.scale.max(1) as f64);
+        assert_eq!(app.zoom, 0.5);
+        // 100x80 image at zoom 0.5 in the 300x240 test canvas.
+        assert_eq!(app.pan, ((300.0 - 50.0) / 2.0, (240.0 - 40.0) / 2.0));
     }
 
     #[test]
