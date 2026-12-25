@@ -858,7 +858,7 @@ impl App {
         ui.ctx.move_to(rect.x + 0.5, rect.y);
         ui.ctx.line_to(rect.x + 0.5, rect.bottom());
         let _ = ui.ctx.stroke();
-        let colors_h: f64 = 226.0;
+        let colors_h: f64 = 248.0;
         let history_h: f64 = 168.0;
         let colors_rect = Rect::new(rect.x, rect.y, rect.w, colors_h.min(rect.h));
         let history_rect = Rect::new(
@@ -919,7 +919,7 @@ impl App {
         }
         ui.text(
             x + 2.0,
-            ys + 62.0,
+            ys + 58.0,
             "Primary",
             FontKind::Sans,
             10.0,
@@ -927,7 +927,7 @@ impl App {
         );
         ui.text(
             x + 64.0,
-            ys + 62.0,
+            ys + 58.0,
             "Secondary (X: swap)",
             FontKind::Sans,
             10.0,
@@ -942,7 +942,7 @@ impl App {
         }
         if ui.tool_button(
             "colors-swap",
-            Rect::new(x + 92.0, ys + 20.0, 28.0, 24.0),
+            Rect::new(x + 88.0, ys + 20.0, 44.0, 24.0),
             "Swap",
             true,
         ) {
@@ -963,7 +963,7 @@ impl App {
             }
             ui.text(
                 fx,
-                rect.y + 100.0,
+                rect.y + 108.0,
                 names[i],
                 FontKind::Sans,
                 10.0,
@@ -973,7 +973,7 @@ impl App {
             let mut tmp = std::mem::take(&mut self.rgba_strs[i]);
             let out = ui.text_field(
                 &id,
-                Rect::new(fx, rect.y + 102.0, 38.0, 22.0),
+                Rect::new(fx, rect.y + 124.0, 34.0, 22.0),
                 &mut tmp,
                 true,
             );
@@ -985,12 +985,20 @@ impl App {
                     self.set_active_color(c);
                 }
             }
-            fx += 44.0;
+            fx += 38.0;
         }
+        ui.text(
+            fx + 4.0,
+            rect.y + 108.0,
+            "Hex",
+            FontKind::Sans,
+            10.0,
+            ui.st.palette.text_dim,
+        );
         let mut hex_tmp = std::mem::take(&mut self.hex_str);
         let hex_out = ui.text_field(
             "hex",
-            Rect::new(fx + 2.0, rect.y + 102.0, 58.0, 22.0),
+            Rect::new(fx + 4.0, rect.y + 124.0, 70.0, 22.0),
             &mut hex_tmp,
             true,
         );
@@ -1010,7 +1018,7 @@ impl App {
         }
 
         // Palette grid.
-        let py = rect.y + 136.0;
+        let py = rect.y + 156.0;
         let cell_w = 26.0;
         let cell_h = 18.0;
         for (i, c) in PALETTE.iter().enumerate() {
