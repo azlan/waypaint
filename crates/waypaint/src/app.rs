@@ -1563,9 +1563,39 @@ impl App {
             } else if ui.hovered(row) {
                 ui.fill_rrect(row, 4.0, ui.st.palette.button_hover);
             }
-            // Thumbnail.
+            // Thumbnail over a checkerboard so the layer's
+            // transparency is visible (a white backing made
+            // pasted layers look opaque around the image).
             let thumb = Rect::new(row.x + 4.0, row.y + 3.0, 44.0, row.h - 6.0);
-            ui.fill_rrect(thumb, 2.0, ui.st.palette.surface);
+            {
+                let ctx = ui.ctx;
+                let _ = ctx.save();
+                ctx.rectangle(thumb.x, thumb.y, thumb.w, thumb.h);
+                let _ = ctx.clip();
+                let (c1, c2) = if self.dark_theme {
+                    ((0.30, 0.30, 0.32), (0.20, 0.20, 0.22))
+                } else {
+                    ((0.80, 0.80, 0.82), (0.94, 0.94, 0.96))
+                };
+                let cell = 7.0;
+                let mut yy = thumb.y;
+                let mut row_i = 0;
+                while yy < thumb.bottom() {
+                    let mut xx = thumb.x;
+                    let mut col_i = 0;
+                    while xx < thumb.right() {
+                        let c = if (row_i + col_i) % 2 == 0 { c1 } else { c2 };
+                        ctx.set_source_rgb(c.0, c.1, c.2);
+                        ctx.rectangle(xx, yy, cell, cell);
+                        let _ = ctx.fill();
+                        xx += cell;
+                        col_i += 1;
+                    }
+                    yy += cell;
+                    row_i += 1;
+                }
+                let _ = ctx.restore();
+            }
             if let Some(surf) = self.layer_surfaces.get(idx).and_then(|o| o.as_ref()) {
                 let _ = ui.ctx.save();
                 ui.ctx.rectangle(thumb.x, thumb.y, thumb.w, thumb.h);
@@ -4124,6 +4154,20 @@ mod tests {
         // Tool letter T selects it too.
         app.on_key(0x74, false, false, false, "");
         assert_eq!(app.tool, Tool::MoveLayer);
+    }
+
+    #[test]
+    fn thumb_preserves_alpha() {
+        let mut r = Raster::transparent(44, 27);
+        r.set(0, 0, [255, 0, 0, 128]);
+        r.set(43, 26, [0, 0, 255, 255]);
+        let mut surf = raster_to_thumb(&r);
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let alpha = |x: usize, y: usize| data[y * stride + x * 4 + 3];
+        assert_eq!(alpha(0, 0), 128, "semi-transparent preserved in thumb");
+        assert_eq!(alpha(43, 26), 255);
+        assert_eq!(alpha(22, 13), 0, "transparent stays transparent in thumb");
     }
 
     #[test]

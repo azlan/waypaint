@@ -920,6 +920,42 @@ mod tests {
     }
 
     #[test]
+    fn paste_preserves_alpha_on_new_layer() {
+        // Pasted layer must keep exact alpha: semi-transparent
+        // pixels stay semi-transparent, fully transparent src
+        // pixels stay transparent (revealing layers below), and
+        // the area outside the pasted rect is transparent.
+        let mut doc = Document::new(10, 10, Some(WHITE));
+        let mut src = Raster::transparent(4, 2);
+        src.set(0, 0, [255, 0, 0, 128]);
+        src.set(1, 0, [0, 255, 0, 0]);
+        src.set(2, 0, [0, 0, 255, 255]);
+        doc.paste(&src, 3, 3, "Pasted Layer");
+        let top = &doc.layers[1].raster;
+        assert_eq!(
+            top.get(3, 3),
+            Some([255, 0, 0, 128]),
+            "semi-transparent preserved"
+        );
+        assert_eq!(
+            top.get(4, 3),
+            Some(TRANSPARENT),
+            "transparent stays transparent"
+        );
+        assert_eq!(top.get(5, 3), Some([0, 0, 255, 255]));
+        assert_eq!(
+            top.get(0, 0),
+            Some(TRANSPARENT),
+            "outside paste is transparent"
+        );
+        // Composite: semi red over white blends; transparent
+        // src reveals the white layer below untouched.
+        let flat = doc.composite();
+        assert_eq!(flat.get(3, 3), Some([255, 127, 127, 255]));
+        assert_eq!(flat.get(4, 3), Some(WHITE));
+    }
+
+    #[test]
     fn resize_canvas_pads_and_truncates() {
         let mut doc = doc_with(4, 4);
         doc.active_layer_mut().raster.set(3, 3, [255, 0, 0, 255]);
