@@ -5554,7 +5554,7 @@ mod tests {
         app.drag = None;
         draw(&mut app);
         // Toolbar New button centre (34, 75) is pointer.
-        assert_eq!(at(&app, 34.0, 75.0), Some(CursorKind::Pointer));
+        assert_eq!(at(&app, 34.0, 75.0), Some(CursorKind::Default));
         // Modal dialog overlays the canvas with default cursor,
         // while its fields/buttons keep text/pointer cursors.
         app.dialog = Some(Dialog::New {
@@ -5576,8 +5576,8 @@ mod tests {
         );
         assert_eq!(
             at(&app, 436.0, 378.0),
-            Some(CursorKind::Pointer),
-            "dialog Cancel button is a pointer"
+            Some(CursorKind::Default),
+            "dialog Cancel button keeps the standard arrow"
         );
     }
 

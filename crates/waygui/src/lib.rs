@@ -775,7 +775,7 @@ impl<'a> Ui<'a> {
 
     /// Invisible clickable area; returns true on click (release).
     pub fn clickable(&mut self, id: &str, r: Rect) -> bool {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         self.claim_press(id, r);
         if self.released_inside(id, r) {
             self.st.active = None;
@@ -789,7 +789,7 @@ impl<'a> Ui<'a> {
     /// mouse-down, like QTabBar, instead of on release —
     /// release-activation feels laggy for tab switching.
     pub fn pressed(&mut self, id: &str, r: Rect) -> bool {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         let hit = self.claim_press(id, r);
         if hit {
             self.st.active = None;
@@ -847,7 +847,7 @@ impl<'a> Ui<'a> {
         ghost: bool,
     ) -> bool {
         if enabled {
-            self.set_cursor(r, CursorKind::Pointer);
+            self.set_cursor(r, CursorKind::Default);
         }
         let hovered = enabled && self.hovered(r);
         let pressed = enabled && self.st.active.as_deref() == Some(id);
@@ -928,7 +928,7 @@ impl<'a> Ui<'a> {
     /// Segmented-toggle button (e.g. inspector LE/BE): the
     /// active segment is filled accent-blue with white text.
     pub fn segmented_button(&mut self, id: &str, r: Rect, label: &str, active: bool) -> bool {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         let claimed = self.claim_press(id, r);
         let _ = claimed;
         let hovered = self.hovered(r);
@@ -962,7 +962,7 @@ impl<'a> Ui<'a> {
     }
 
     pub fn checkbox(&mut self, id: &str, r: Rect, label: &str, value: &mut bool) -> bool {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         // Claim the press (sets active); the click fires on
         // release-inside in a later frame, like buttons. Gating
         // on this frame's claim broke slow (human) clicks.
@@ -1012,7 +1012,7 @@ impl<'a> Ui<'a> {
 
     #[allow(dead_code)]
     pub fn radio(&mut self, id: &str, r: Rect, label: &str, selected: bool) -> bool {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         // Fire on release-inside (see checkbox note).
         self.claim_press(id, r);
         let c = (r.x + 8.0, r.y + r.h / 2.0);
@@ -1413,7 +1413,7 @@ impl<'a> Ui<'a> {
     /// list drawn later by `combo_overlay` (topmost layer);
     /// selection is reported by `combo_overlay` as (id, index).
     pub fn combo(&mut self, id: &str, r: Rect, current: &str, options: &[String]) {
-        self.set_cursor(r, CursorKind::Pointer);
+        self.set_cursor(r, CursorKind::Default);
         let _ = self.claim_press(id, r);
         let hovered = self.hovered(r);
         let is_open = self.st.open_combo.as_deref() == Some(id);
@@ -1511,7 +1511,7 @@ impl<'a> Ui<'a> {
             if focused { 1.6 } else { 1.0 },
         );
         let outcome = self.text_field_impl(id, field_r, value, true, false);
-        self.set_cursor(btn_r, CursorKind::Pointer);
+        self.set_cursor(btn_r, CursorKind::Default);
         // Separator + arrow in the button zone.
         self.fill(
             Rect::new(btn_r.x, btn_r.y + 3.0, 1.0, btn_r.h - 6.0),
@@ -1580,7 +1580,7 @@ impl<'a> Ui<'a> {
                 list.w - 6.0,
                 item_h - 2.0,
             );
-            self.set_cursor(ir, CursorKind::Pointer);
+            self.set_cursor(ir, CursorKind::Default);
             let hov = self.hovered(ir);
             if hov {
                 self.fill_rrect(ir, 4.0, self.st.palette.sel_bg);
@@ -1627,7 +1627,7 @@ impl<'a> Ui<'a> {
         for menu in menus {
             let tw = self.measure(menu.label, FontKind::Sans, 13.0) + 16.0;
             let r = Rect::new(cx, y, tw, bar_h);
-            self.set_cursor(r, CursorKind::Pointer);
+            self.set_cursor(r, CursorKind::Default);
             let is_open = open_title.as_deref() == Some(menu.label);
             let pill = Rect::new(r.x + 2.0, y + 3.0, tw - 4.0, bar_h - 6.0);
             if is_open {
@@ -1896,7 +1896,7 @@ impl<'a> Ui<'a> {
                 } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
                     if *enabled {
-                        self.set_cursor(r, CursorKind::Pointer);
+                        self.set_cursor(r, CursorKind::Default);
                     }
                     let hov = *enabled && (self.hovered(r) || kbd);
                     if hov {
@@ -1952,7 +1952,7 @@ impl<'a> Ui<'a> {
                 }
                 MenuItem::Submenu { label, items: sub } => {
                     let r = Rect::new(ix, iy, iw, ITEM_H);
-                    self.set_cursor(r, CursorKind::Pointer);
+                    self.set_cursor(r, CursorKind::Default);
                     let id = format!("{}/{}", path.join("/"), label);
                     let hov = self.hovered(r) || kbd;
                     if hov && self.st.open_submenu.as_deref() != Some(id.as_str()) {
@@ -2206,11 +2206,11 @@ mod tests {
                 .find(|(r, _)| r.contains(x, y))
                 .map(|(_, k)| *k)
         };
-        assert_eq!(at(20.0, 20.0), Some(CursorKind::Pointer), "button");
+        assert_eq!(at(20.0, 20.0), Some(CursorKind::Default), "button");
         assert_eq!(at(120.0, 20.0), None, "disabled button keeps default");
         assert_eq!(at(20.0, 60.0), Some(CursorKind::Text), "text field");
-        assert_eq!(at(20.0, 90.0), Some(CursorKind::Pointer), "combo");
-        assert_eq!(at(20.0, 120.0), Some(CursorKind::Pointer), "checkbox");
+        assert_eq!(at(20.0, 90.0), Some(CursorKind::Default), "combo");
+        assert_eq!(at(20.0, 120.0), Some(CursorKind::Default), "checkbox");
         // Empty background has no hit rect (fallback arrow).
         assert_eq!(at(180.0, 90.0), None);
     }

@@ -97,8 +97,10 @@ scaled-CTM stroke, which distorted thickness).
   matching rect, with CSD resize bands (8px, dialog-suppressed)
   taking priority; bottom-right corner is NWSE. Text fields/combos'
   text side register Text; buttons, checkboxes, combos, menu titles,
-  enabled menu items, tools/layers/history rows, palette/swatches,
-  titlebar buttons and splitter handles register Pointer; dialogs
+  enabled menu items, tools/layers/history rows, palette/swatches
+  and titlebar buttons register Default (standard arrow, like
+  Qt/Breeze; hand `Pointer` is only for `Ui::link` hyperlinks);
+  splitter handles register resize cursors; dialogs
   push Default over the whole window (so the canvas crosshair never
   leaks through), menus/combos push Default panels + Pointer items
   after the canvas. Canvas tools: Crosshair for paint/select/picker/
