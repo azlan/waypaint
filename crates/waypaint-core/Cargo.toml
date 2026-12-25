@@ -1,0 +1,9 @@
+[package]
+name = "waypaint-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Waypaint backend: RGBA raster, layers, history, image ops (no GUI deps)"
+
+[dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif"] }

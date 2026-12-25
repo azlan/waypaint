@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Waypaint
+GenericName=Raster Image Editor
+Comment=Minimal Paint.NET-style image editor for Wayland
+Exec=waypaint %F
+Icon=waypaint
+Terminal=false
+Categories=Graphics;RasterGraphics;
+MimeType=image/png;image/jpeg;image/bmp;image/gif;
+StartupWMClass=waypaint

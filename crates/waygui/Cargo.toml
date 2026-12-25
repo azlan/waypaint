@@ -1,0 +1,10 @@
+[package]
+name = "waygui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Shared immediate-mode Wayland/Cairo widget toolkit (waypad, hhd, waypaint)"
+
+[dependencies]
+cairo-rs = "0.22"
+xkbcommon = "0.9"

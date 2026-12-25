@@ -1,0 +1,2912 @@
+//! Waypaint document/UI model: menus, toolbar, Tools/Colors/
+//! Layers/History panels, canvas interaction and dialogs, drawn
+//! with the shared `waygui` widgets over `waypaint-core` pixels.
+//!
+//! Paint.NET layout being cloned (minimal): menu bar + toolbar on
+//! top, Tools window left, canvas centre, Colors/Layers/History
+//! windows right, status bar bottom. One document (no image tabs),
+//! layers and unlimited-feeling history included, no effects/text.
+
+use std::path::PathBuf;
+
+use waygui::{
+    FieldOutcome, FontKind, MenuDef, MenuHit, MenuItem, Rect, Ui, UiState, PALETTE_DARK,
+    PALETTE_LIGHT,
+};
+use waypaint_core::{
+    blend_over, ellipse_shape, flood_fill, rect_shape, stamp, stamp_erase, Color, Document, IRect,
+    Raster, ShapeMode, TRANSPARENT, WHITE,
+};
+use xkbcommon::xkb::keysyms::*;
+
+use crate::App;
+
+const TITLE_H: f64 = 30.0;
+const MENU_H: f64 = 26.0;
+const TOOLBAR_H: f64 = 38.0;
+const STATUS_H: f64 = 26.0;
+const TOOLS_W: f64 = 104.0;
+const RIGHT_W: f64 = 252.0;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tool {
+    Select,
+    Brush,
+    Pencil,
+    Eraser,
+    Fill,
+    Picker,
+    Line,
+    Rectangle,
+    Ellipse,
+    Zoom,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Brush => "Brush",
+            Tool::Pencil => "Pencil",
+            Tool::Eraser => "Eraser",
+            Tool::Fill => "Fill",
+            Tool::Picker => "Picker",
+            Tool::Line => "Line",
+            Tool::Rectangle => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            Tool::Zoom => "Zoom",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Drag on the canvas to select. Image > Crop to Selection crops to it.",
+            Tool::Brush => "Drag to paint with the primary colour. [ ] changes brush size.",
+            Tool::Pencil => "Drag to draw 1px lines with the primary colour.",
+            Tool::Eraser => "Drag to erase to transparency.",
+            Tool::Fill => "Click a region to fill it with the primary colour.",
+            Tool::Picker => "Click to pick a colour (Shift-click: secondary).",
+            Tool::Line => "Drag to draw a straight line.",
+            Tool::Rectangle => "Drag to draw a rectangle (fill = tool bar setting).",
+            Tool::Ellipse => "Drag to draw an ellipse (fill = tool bar setting).",
+            Tool::Zoom => "Click to zoom in; right-click to zoom out. Ctrl+wheel zooms too.",
+        }
+    }
+    pub const ALL: [Tool; 10] = [
+        Tool::Select,
+        Tool::Brush,
+        Tool::Pencil,
+        Tool::Eraser,
+        Tool::Fill,
+        Tool::Picker,
+        Tool::Line,
+        Tool::Rectangle,
+        Tool::Ellipse,
+        Tool::Zoom,
+    ];
+}
+
+#[derive(Clone)]
+pub enum Pending {
+    Exit,
+    New,
+    OpenPath(PathBuf),
+}
+
+pub enum Dialog {
+    New { w: String, h: String, bg: String },
+    Resize { w: String, h: String },
+    About,
+    Message(String),
+    Confirm { text: String, pending: Pending },
+}
+
+#[derive(Clone, Copy)]
+pub enum Drag {
+    Stroke {
+        last: (i32, i32),
+        erase: bool,
+    },
+    Shape {
+        start: (i32, i32),
+        cur: (i32, i32),
+    },
+    Select {
+        start: (i32, i32),
+    },
+    Pan {
+        start_ptr: (f64, f64),
+        start_pan: (f64, f64),
+    },
+}
+
+#[derive(Clone)]
+enum Action {
+    New,
+    Open,
+    Save,
+    SaveAs,
+    Exit,
+    Undo,
+    Redo,
+    Copy,
+    Paste,
+    CropToSelection,
+    ClearSelection,
+    Resize,
+    FlipHorizontal,
+    FlipVertical,
+    Rotate90,
+    AddLayer,
+    DuplicateLayer,
+    DeleteLayer,
+    MergeDown,
+    ZoomIn,
+    ZoomOut,
+    Zoom100,
+    ZoomFit,
+    ToggleDark,
+    About,
+    NewConfirm { w: String, h: String, bg: String },
+    ResizeConfirm { w: String, h: String },
+    ConfirmSave,
+    ConfirmDiscard,
+    ConfirmCancel,
+}
+
+/// Decode a `text/uri-list` drop (file:// lines, %XX unescaped).
+pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some(rest) = line.strip_prefix("file://") else {
+            continue;
+        };
+        let path = rest.strip_prefix("localhost").unwrap_or(rest);
+        let bytes = path.as_bytes();
+        let mut decoded: Vec<u8> = Vec::with_capacity(bytes.len());
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'%' && i + 2 < bytes.len() {
+                let hex = std::str::from_utf8(&bytes[i + 1..i + 3]).unwrap_or("");
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    decoded.push(v);
+                    i += 3;
+                    continue;
+                }
+            }
+            decoded.push(bytes[i]);
+            i += 1;
+        }
+        out.push(PathBuf::from(
+            String::from_utf8_lossy(&decoded).into_owned(),
+        ));
+    }
+    out
+}
+
+/// Straight RGBA pixels -> premultiplied cairo ARgb32 surface.
+fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
+    let w = r.w.max(1) as i32;
+    let h = r.h.max(1) as i32;
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w, h).expect("cairo surface");
+    let stride = surf.stride().max(0) as usize;
+    if let Ok(mut data) = surf.data() {
+        let d: &mut [u8] = &mut data;
+        for y in 0..r.h as usize {
+            for x in 0..r.w as usize {
+                let c = r.px[(y * r.w as usize + x) * 4..(y * r.w as usize + x) * 4 + 4]
+                    .try_into()
+                    .unwrap_or([0, 0, 0, 0]);
+                let a = c[3] as u32;
+                let i = y * stride + x * 4;
+                if i + 3 < d.len() {
+                    d[i] = (c[2] as u32 * a / 255) as u8; // B
+                    d[i + 1] = (c[1] as u32 * a / 255) as u8; // G
+                    d[i + 2] = (c[0] as u32 * a / 255) as u8; // R
+                    d[i + 3] = c[3]; // A
+                }
+            }
+        }
+    }
+    surf.mark_dirty();
+    surf
+}
+
+fn panel_header(ui: &Ui, rect: Rect, text: &str) {
+    ui.fill(
+        Rect::new(rect.x, rect.y, rect.w, 24.0),
+        ui.st.palette.button,
+    );
+    ui.hline(rect.x, rect.right(), rect.y + 23.5, ui.st.palette.border);
+    ui.text(
+        rect.x + 8.0,
+        ui.line_top(Rect::new(rect.x, rect.y, rect.w, 24.0), 12.0),
+        text,
+        FontKind::SansBold,
+        12.0,
+        ui.st.palette.text,
+    );
+}
+
+const PALETTE: [Color; 32] = [
+    [0, 0, 0, 255],
+    [64, 64, 64, 255],
+    [128, 128, 128, 255],
+    [192, 192, 192, 255],
+    [255, 255, 255, 255],
+    [255, 0, 0, 255],
+    [255, 128, 0, 255],
+    [255, 255, 0, 255],
+    [128, 255, 0, 255],
+    [0, 255, 0, 255],
+    [0, 255, 128, 255],
+    [0, 255, 255, 255],
+    [0, 128, 255, 255],
+    [0, 0, 255, 255],
+    [128, 0, 255, 255],
+    [255, 0, 255, 255],
+    [128, 0, 0, 255],
+    [128, 64, 0, 255],
+    [128, 128, 0, 255],
+    [0, 128, 0, 255],
+    [0, 128, 128, 255],
+    [0, 0, 128, 255],
+    [64, 0, 128, 255],
+    [128, 0, 64, 255],
+    [192, 128, 64, 255],
+    [255, 192, 128, 255],
+    [255, 128, 192, 255],
+    [192, 192, 255, 255],
+    [160, 200, 255, 255],
+    [160, 255, 200, 255],
+    [255, 255, 160, 255],
+    [255, 200, 160, 255],
+];
+
+impl App {
+    // ---- view helpers ----
+
+    pub fn fit_to_window(&mut self) {
+        let r = self.canvas_rect;
+        if r.w < 10.0 || r.h < 10.0 {
+            return;
+        }
+        let zx = (r.w - 32.0) / self.doc.w.max(1) as f64;
+        let zy = (r.h - 32.0) / self.doc.h.max(1) as f64;
+        self.zoom = zx.min(zy).clamp(0.01, 64.0);
+        self.pan = (
+            (r.w - self.doc.w as f64 * self.zoom) / 2.0,
+            (r.h - self.doc.h as f64 * self.zoom) / 2.0,
+        );
+    }
+
+    fn img_origin(&self) -> (f64, f64) {
+        (
+            self.canvas_rect.x + self.pan.0,
+            self.canvas_rect.y + self.pan.1,
+        )
+    }
+
+    fn screen_to_img(&self, x: f64, y: f64) -> (i32, i32) {
+        let (ox, oy) = self.img_origin();
+        (
+            ((x - ox) / self.zoom).floor() as i32,
+            ((y - oy) / self.zoom).floor() as i32,
+        )
+    }
+
+    pub fn zoom_at_pointer(&mut self, x: f64, y: f64, factor: f64) {
+        if self.canvas_rect.w <= 0.0 {
+            return;
+        }
+        let (ix, iy) = self.screen_to_img(x, y);
+        let nz = (self.zoom * factor).clamp(0.01, 64.0);
+        let (ox, oy) = self.img_origin();
+        // Keep the image point under the cursor stationary.
+        self.pan.0 += (x - ox) - ix as f64 * nz - (x - ox) + ix as f64 * self.zoom;
+        self.pan.0 = x - self.canvas_rect.x - ix as f64 * nz;
+        self.pan.1 = y - self.canvas_rect.y - iy as f64 * nz;
+        let _ = oy;
+        self.zoom = nz;
+        self.mark_dirty();
+    }
+
+    fn zoom_center(&mut self, factor: f64) {
+        let r = self.canvas_rect;
+        self.zoom_at_pointer(r.x + r.w / 2.0, r.y + r.h / 2.0, factor);
+    }
+
+    fn reset_view_after_doc_change(&mut self) {
+        self.selection = None;
+        self.drag = None;
+        self.history_seen = -1;
+        self.layers_scroll = 0.0;
+        self.history_scroll = 0.0;
+        self.surfaces_dirty = true;
+        self.fit_to_window();
+        self.mark_dirty();
+    }
+
+    pub fn set_tool(&mut self, t: Tool) {
+        if t != Tool::Picker {
+            self.prev_tool = t;
+        }
+        self.tool = t;
+        self.drag = None;
+    }
+
+    fn active_color(&self) -> Color {
+        if self.color_target_primary {
+            self.primary
+        } else {
+            self.secondary
+        }
+    }
+
+    fn set_active_color(&mut self, c: Color) {
+        if self.color_target_primary {
+            self.primary = c;
+        } else {
+            self.secondary = c;
+        }
+    }
+
+    fn window_title(&self) -> String {
+        let name = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled".to_string());
+        if self.doc.dirty {
+            format!("*{name} - Waypaint")
+        } else {
+            format!("{name} - Waypaint")
+        }
+    }
+
+    fn ensure_surfaces(&mut self) {
+        let stale = self.surfaces_dirty
+            || match &self.composite_surface {
+                Some(s) => {
+                    s.width() != self.doc.w.max(1) as i32 || s.height() != self.doc.h.max(1) as i32
+                }
+                None => true,
+            }
+            || self.layer_surfaces.len() != self.doc.layers.len();
+        if !stale {
+            return;
+        }
+        self.composite_surface = Some(raster_to_surface(&self.doc.composite()));
+        self.layer_surfaces = self
+            .doc
+            .layers
+            .iter()
+            .map(|l| raster_to_surface(&l.raster))
+            .collect();
+        self.surfaces_dirty = false;
+    }
+
+    // ---- menus ----
+
+    fn build_menus(&self) -> Vec<MenuDef> {
+        let sel = self
+            .selection
+            .is_some_and(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+        vec![
+            MenuDef {
+                label: "File",
+                items: vec![
+                    MenuItem::action("New...", "Ctrl+N"),
+                    MenuItem::action("Open...", "Ctrl+O"),
+                    MenuItem::sep(),
+                    MenuItem::action_enabled("Save", "Ctrl+S", true),
+                    MenuItem::action("Save As...", "Ctrl+Shift+S"),
+                    MenuItem::sep(),
+                    MenuItem::action("Exit", "Ctrl+Q"),
+                ],
+            },
+            MenuDef {
+                label: "Edit",
+                items: vec![
+                    MenuItem::action_enabled("Undo", "Ctrl+Z", self.doc.can_undo()),
+                    MenuItem::action_enabled("Redo", "Ctrl+Y", self.doc.can_redo()),
+                    MenuItem::sep(),
+                    MenuItem::action("Copy", "Ctrl+C"),
+                    MenuItem::action("Paste", "Ctrl+V"),
+                    MenuItem::sep(),
+                    MenuItem::action_enabled("Crop to Selection", "Ctrl+Shift+X", sel),
+                    MenuItem::action_enabled("Clear Selection", "Del", sel),
+                ],
+            },
+            MenuDef {
+                label: "Image",
+                items: vec![
+                    MenuItem::action("Resize Canvas...", ""),
+                    MenuItem::action_enabled("Crop to Selection", "", sel),
+                    MenuItem::sep(),
+                    MenuItem::action("Flip Horizontal", ""),
+                    MenuItem::action("Flip Vertical", ""),
+                    MenuItem::action("Rotate 90° Clockwise", ""),
+                    MenuItem::sep(),
+                    MenuItem::action("Add Layer", ""),
+                    MenuItem::action("Duplicate Layer", ""),
+                    MenuItem::action_enabled("Delete Layer", "", self.doc.layers.len() > 1),
+                    MenuItem::action_enabled("Merge Layer Down", "", self.doc.active > 0),
+                ],
+            },
+            MenuDef {
+                label: "View",
+                items: vec![
+                    MenuItem::action("Zoom In", "Ctrl++"),
+                    MenuItem::action("Zoom Out", "Ctrl+-"),
+                    MenuItem::action("Zoom 100%", "Ctrl+0"),
+                    MenuItem::action("Zoom to Fit", "Ctrl+Shift+F"),
+                    MenuItem::sep(),
+                    MenuItem::check_sc("Dark Theme", "", self.dark_theme),
+                ],
+            },
+            MenuDef {
+                label: "Help",
+                items: vec![MenuItem::action("About Waypaint", "")],
+            },
+        ]
+    }
+
+    // ---- frame ----
+
+    pub fn draw_frame(&mut self, ctx: &cairo::Context, w: f64, h: f64) {
+        let menus = self.build_menus();
+        let mut ui_state = std::mem::take(&mut self.ui);
+        ui_state.palette = if self.dark_theme {
+            PALETTE_DARK
+        } else {
+            PALETTE_LIGHT
+        };
+        let mut actions: Vec<Action> = Vec::new();
+        let mut dialog_taken = self.dialog.take();
+        let dialog_open = dialog_taken.is_some();
+        let mut dialog_closed = false;
+        {
+            let mut ui = Ui::new(ctx, &mut ui_state);
+            ui.begin_frame();
+            ui.st.modal = dialog_open;
+            let win = Rect::new(0.0, 0.0, w, h);
+            ui.fill(win, ui.st.palette.window);
+            if self.toplevel_decoration.is_none() {
+                self.csd_active = self.decoration_manager.is_none();
+            }
+            let title_h = if self.csd_active {
+                self.draw_titlebar(&mut ui, w, h)
+            } else {
+                0.0
+            };
+            let menu_y = title_h;
+            let toolbar_y = title_h + MENU_H;
+            let content_y = toolbar_y + TOOLBAR_H;
+            let status_y = (h - STATUS_H).max(content_y);
+            let content_h = (status_y - content_y).max(0.0);
+
+            let tools_rect = Rect::new(0.0, content_y, TOOLS_W, content_h);
+            let right_rect = Rect::new(w - RIGHT_W, content_y, RIGHT_W, content_h);
+            let canvas_rect = Rect::new(
+                TOOLS_W,
+                content_y,
+                (w - TOOLS_W - RIGHT_W).max(0.0),
+                content_h,
+            );
+            let first_canvas = self.canvas_rect.w == 0.0;
+            self.canvas_rect = canvas_rect;
+            if first_canvas {
+                self.fit_to_window();
+            }
+            ui.register_scroll("canvas", canvas_rect);
+
+            ui.menu_bar(0.0, menu_y, w, &menus);
+            ui.block_open_menu(&menus, menu_y + MENU_H);
+
+            self.draw_toolbar(
+                &mut ui,
+                Rect::new(0.0, toolbar_y, w, TOOLBAR_H),
+                &mut actions,
+            );
+            self.draw_tools_panel(&mut ui, tools_rect);
+            self.draw_right_panels(&mut ui, right_rect);
+            self.draw_canvas(&mut ui, canvas_rect);
+            self.draw_status_bar(&mut ui, Rect::new(0.0, status_y, w, STATUS_H), title_h);
+
+            if let Some(hit) = ui.menu_dropdown(&menus, menu_y + MENU_H) {
+                if let Some(a) = action_from_path(&hit) {
+                    actions.push(a);
+                }
+            }
+
+            if dialog_taken.is_some() {
+                ui.st.modal = false;
+                let dlg = dialog_taken.as_mut().unwrap();
+                dialog_closed = !self.draw_dialog(&mut ui, dlg, win, &mut actions);
+            }
+            if let Some((id, idx)) = ui.combo_overlay() {
+                self.combo_chosen(&id, idx);
+            }
+            ui.end_frame();
+        }
+        self.ui = ui_state;
+        self.dialog = if dialog_closed { None } else { dialog_taken };
+
+        // Text-field clipboard plumbing (ui toolkit queues these).
+        if let Some(text) = self.ui.clipboard_out.take() {
+            if let Some(qh) = self.qh_stored.clone() {
+                self.set_clipboard_text(&qh, text);
+            }
+        }
+        if let Some(id) = self.ui.paste_request.take() {
+            if let Some(conn) = self.conn_stored.clone() {
+                let text = self.clipboard_text(&conn);
+                if !text.is_empty() {
+                    self.ui.pending_paste = Some((id, text));
+                    self.mark_dirty();
+                }
+            }
+        }
+
+        let title = self.window_title();
+        self.set_title(&title);
+
+        for a in actions {
+            self.do_action(a);
+        }
+    }
+
+    fn combo_chosen(&mut self, id: &str, idx: usize) {
+        match id {
+            "brush-size" => {
+                const SIZES: [&str; 10] = ["1", "2", "3", "4", "6", "8", "12", "16", "24", "32"];
+                if let Some(s) = SIZES.get(idx) {
+                    self.brush_str = s.to_string();
+                    self.brush_size = s.parse().unwrap_or(4);
+                }
+            }
+            "shape-mode" => {
+                self.shape_mode = match idx {
+                    1 => ShapeMode::Filled,
+                    2 => ShapeMode::Both,
+                    _ => ShapeMode::Outline,
+                };
+            }
+            "new-bg" => {
+                const BGS: [&str; 3] = ["Transparent", "White", "Black"];
+                if let Some(Dialog::New { bg, .. }) = &mut self.dialog {
+                    if let Some(b) = BGS.get(idx) {
+                        *bg = b.to_string();
+                    }
+                }
+            }
+            _ => {}
+        }
+        self.mark_dirty();
+    }
+
+    fn draw_toolbar(&mut self, ui: &mut Ui, rect: Rect, actions: &mut Vec<Action>) {
+        ui.fill(rect, ui.st.palette.window);
+        ui.hline(
+            rect.x,
+            rect.right(),
+            rect.bottom() - 0.5,
+            ui.st.palette.border,
+        );
+        let by = rect.y + 5.0;
+        let bh = 28.0;
+        let mut x = 8.0;
+        macro_rules! tbtn {
+            ($id:expr, $label:expr, $enabled:expr, $bw:expr, $act:expr) => {{
+                let r = Rect::new(x, by, $bw, bh);
+                if ui.tool_button($id, r, $label, $enabled) {
+                    actions.push($act);
+                }
+                x += $bw + 4.0;
+            }};
+        }
+        tbtn!("tb-new", "New", true, 52.0, Action::New);
+        tbtn!("tb-open", "Open", true, 56.0, Action::Open);
+        tbtn!("tb-save", "Save", true, 52.0, Action::Save);
+        tbtn!("tb-saveas", "Save As", true, 68.0, Action::SaveAs);
+        x += 6.0;
+        ui.ctx.set_source_rgb(
+            ui.st.palette.border.0,
+            ui.st.palette.border.1,
+            ui.st.palette.border.2,
+        );
+        ui.ctx.set_line_width(1.0);
+        ui.ctx.move_to(x, rect.y + 7.0);
+        ui.ctx.line_to(x, rect.bottom() - 7.0);
+        let _ = ui.ctx.stroke();
+        x += 10.0;
+        tbtn!("tb-undo", "Undo", self.doc.can_undo(), 56.0, Action::Undo);
+        tbtn!("tb-redo", "Redo", self.doc.can_redo(), 56.0, Action::Redo);
+        x += 10.0;
+        // Brush size (editable combo).
+        let tw = ui.measure("Brush:", FontKind::Sans, 12.0);
+        ui.text(
+            x,
+            ui.line_top(Rect::new(x, by, tw, bh), 12.0),
+            "Brush:",
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+        x += tw + 4.0;
+        let sizes: Vec<String> = [
+            "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let mut tmp = std::mem::take(&mut self.brush_str);
+        let out = ui.combo_edit(
+            "brush-size",
+            Rect::new(x, by + 2.0, 62.0, 24.0),
+            &mut tmp,
+            &sizes,
+        );
+        self.brush_str = tmp;
+        if matches!(out, FieldOutcome::Changed) {
+            if let Ok(v) = self.brush_str.trim().parse::<u32>() {
+                self.brush_size = v.clamp(1, 128);
+                self.brush_str = self.brush_size.to_string();
+            }
+        }
+        x += 70.0;
+        let sw = ui.measure("Shape:", FontKind::Sans, 12.0);
+        ui.text(
+            x,
+            ui.line_top(Rect::new(x, by, sw, bh), 12.0),
+            "Shape:",
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+        x += sw + 4.0;
+        let cur = match self.shape_mode {
+            ShapeMode::Outline => "Outline",
+            ShapeMode::Filled => "Filled",
+            ShapeMode::Both => "Outline + Fill",
+        };
+        ui.combo(
+            "shape-mode",
+            Rect::new(x, by + 2.0, 110.0, 24.0),
+            cur,
+            &[
+                "Outline".to_string(),
+                "Filled".to_string(),
+                "Outline + Fill".to_string(),
+            ],
+        );
+        x += 118.0;
+        // Zoom controls, right-aligned.
+        let zw = 66.0;
+        let zx = rect.right() - 8.0 - zw - 4.0 - 34.0 - 4.0 - 34.0;
+        if ui.tool_button("tb-zout", Rect::new(zx, by, 34.0, bh), "-", true) {
+            actions.push(Action::ZoomOut);
+        }
+        if ui.tool_button(
+            "tb-zpct",
+            Rect::new(zx + 38.0, by, zw, bh),
+            &format!("{}%", (self.zoom * 100.0).round() as i32),
+            true,
+        ) {
+            actions.push(Action::Zoom100);
+        }
+        if ui.tool_button(
+            "tb-zin",
+            Rect::new(zx + 38.0 + zw + 4.0, by, 34.0, bh),
+            "+",
+            true,
+        ) {
+            actions.push(Action::ZoomIn);
+        }
+        let _ = x;
+    }
+
+    fn draw_tools_panel(&mut self, ui: &mut Ui, rect: Rect) {
+        ui.fill(rect, ui.st.palette.panel);
+        ui.ctx.set_source_rgb(
+            ui.st.palette.border.0,
+            ui.st.palette.border.1,
+            ui.st.palette.border.2,
+        );
+        ui.ctx.set_line_width(1.0);
+        ui.ctx.move_to(rect.right() - 0.5, rect.y);
+        ui.ctx.line_to(rect.right() - 0.5, rect.bottom());
+        let _ = ui.ctx.stroke();
+        panel_header(ui, rect, "Tools");
+        let row_h = 27.0;
+        for (i, tool) in Tool::ALL.iter().enumerate() {
+            let ry = rect.y + 28.0 + i as f64 * row_h;
+            if ry + row_h > rect.bottom() {
+                break;
+            }
+            let r = Rect::new(rect.x + 4.0, ry, rect.w - 8.0, row_h - 3.0);
+            let active = self.tool == *tool;
+            if active {
+                ui.fill_rrect(r, 4.0, ui.st.palette.sel_bg);
+            } else if ui.hovered(r) {
+                ui.fill_rrect(r, 4.0, ui.st.palette.button_hover);
+            }
+            let fg = if active {
+                ui.st.palette.on_accent
+            } else {
+                ui.st.palette.text
+            };
+            draw_tool_glyph(ui, *tool, Rect::new(r.x + 3.0, r.y + 2.0, 20.0, 20.0), fg);
+            ui.text(
+                r.x + 27.0,
+                ui.line_top(r, 12.0),
+                tool.label(),
+                FontKind::Sans,
+                12.0,
+                fg,
+            );
+            if ui.pressed(&format!("tool-{}", tool.label()), r) {
+                self.set_tool(*tool);
+            }
+        }
+        // Tip at the bottom of the (possibly tall) panel.
+        let tip_y = rect.bottom() - 56.0;
+        if tip_y > rect.y + 28.0 + 10.0 * row_h {
+            ui.text(
+                rect.x + 8.0,
+                tip_y,
+                "Middle-drag: pan",
+                FontKind::Sans,
+                11.0,
+                ui.st.palette.text_dim,
+            );
+            ui.text(
+                rect.x + 8.0,
+                tip_y + 16.0,
+                "Ctrl+wheel: zoom",
+                FontKind::Sans,
+                11.0,
+                ui.st.palette.text_dim,
+            );
+            ui.text(
+                rect.x + 8.0,
+                tip_y + 32.0,
+                "Del: clear selection",
+                FontKind::Sans,
+                11.0,
+                ui.st.palette.text_dim,
+            );
+        }
+    }
+
+    fn draw_right_panels(&mut self, ui: &mut Ui, rect: Rect) {
+        ui.fill(rect, ui.st.palette.panel);
+        ui.ctx.set_source_rgb(
+            ui.st.palette.border.0,
+            ui.st.palette.border.1,
+            ui.st.palette.border.2,
+        );
+        ui.ctx.set_line_width(1.0);
+        ui.ctx.move_to(rect.x + 0.5, rect.y);
+        ui.ctx.line_to(rect.x + 0.5, rect.bottom());
+        let _ = ui.ctx.stroke();
+        let colors_h: f64 = 226.0;
+        let history_h: f64 = 168.0;
+        let colors_rect = Rect::new(rect.x, rect.y, rect.w, colors_h.min(rect.h));
+        let history_rect = Rect::new(
+            rect.x,
+            rect.bottom() - history_h,
+            rect.w,
+            history_h.min(rect.h),
+        );
+        let layers_rect = Rect::new(
+            rect.x,
+            rect.y + colors_rect.h,
+            rect.w,
+            (history_rect.y - (rect.y + colors_rect.h)).max(0.0),
+        );
+        self.draw_colors_panel(ui, colors_rect);
+        self.draw_layers_panel(ui, layers_rect);
+        self.draw_history_panel(ui, history_rect);
+    }
+
+    fn draw_colors_panel(&mut self, ui: &mut Ui, rect: Rect) {
+        panel_header(ui, rect, "Colors");
+        let _ = ui.ctx.save();
+        ui.ctx.rectangle(rect.x, rect.y, rect.w, rect.h);
+        let _ = ui.ctx.clip();
+        let x = rect.x + 10.0;
+        let ys = rect.y + 30.0;
+        // Secondary behind, primary in front (Paint.NET swatches).
+        let sec = Rect::new(x + 34.0, ys, 46.0, 32.0);
+        let prim = Rect::new(x, ys + 16.0, 54.0, 38.0);
+        for (r, c, is_prim) in [(sec, self.secondary, false), (prim, self.primary, true)] {
+            ui.fill_rrect(r, 3.0, (1.0, 1.0, 1.0));
+            if c[3] < 255 {
+                // checker hint for transparency
+                ui.ctx.set_source_rgb(0.8, 0.8, 0.8);
+                ui.ctx.rectangle(r.x + 2.0, r.y + 2.0, r.w - 4.0, r.h - 4.0);
+                let _ = ui.ctx.fill();
+            }
+            ui.fill_rgba(
+                r.inset(2.0),
+                (
+                    c[0] as f64 / 255.0,
+                    c[1] as f64 / 255.0,
+                    c[2] as f64 / 255.0,
+                    c[3] as f64 / 255.0,
+                ),
+            );
+            let targeted = self.color_target_primary == is_prim;
+            ui.stroke_rrect(
+                r,
+                3.0,
+                if targeted {
+                    ui.st.palette.accent
+                } else {
+                    ui.st.palette.border_strong
+                },
+                if targeted { 2.0 } else { 1.0 },
+            );
+        }
+        ui.text(
+            x + 2.0,
+            ys + 62.0,
+            "Primary",
+            FontKind::Sans,
+            10.0,
+            ui.st.palette.text_dim,
+        );
+        ui.text(
+            x + 64.0,
+            ys + 62.0,
+            "Secondary (X: swap)",
+            FontKind::Sans,
+            10.0,
+            ui.st.palette.text_dim,
+        );
+        if ui.clickable("swatch-primary", prim) {
+            self.color_target_primary = true;
+        }
+        let sec_visible = Rect::new(sec.x, sec.y, sec.right() - prim.right().max(sec.x), sec.h);
+        if ui.clickable("swatch-secondary", sec_visible) {
+            self.color_target_primary = false;
+        }
+        if ui.tool_button(
+            "colors-swap",
+            Rect::new(x + 92.0, ys + 20.0, 28.0, 24.0),
+            "Swap",
+            true,
+        ) {
+            std::mem::swap(&mut self.primary, &mut self.secondary);
+        }
+
+        // Hex + RGBA fields for the targeted colour.
+        let cur = self.active_color();
+        let focus = ui.st.focus.clone();
+        if focus.as_deref() != Some("hex") {
+            self.hex_str = format!("#{:02X}{:02X}{:02X}", cur[0], cur[1], cur[2]);
+        }
+        let names = ["R", "G", "B", "A"];
+        let mut fx = x;
+        for i in 0..4 {
+            if focus.as_deref() != Some(&format!("rgba-{i}")) {
+                self.rgba_strs[i] = cur[i].to_string();
+            }
+            ui.text(
+                fx,
+                rect.y + 100.0,
+                names[i],
+                FontKind::Sans,
+                10.0,
+                ui.st.palette.text_dim,
+            );
+            let id = format!("rgba-{i}");
+            let mut tmp = std::mem::take(&mut self.rgba_strs[i]);
+            let out = ui.text_field(
+                &id,
+                Rect::new(fx, rect.y + 102.0, 38.0, 22.0),
+                &mut tmp,
+                true,
+            );
+            self.rgba_strs[i] = tmp;
+            if matches!(out, FieldOutcome::Changed) {
+                if let Ok(v) = self.rgba_strs[i].trim().parse::<u8>() {
+                    let mut c = self.active_color();
+                    c[i] = v;
+                    self.set_active_color(c);
+                }
+            }
+            fx += 44.0;
+        }
+        let mut hex_tmp = std::mem::take(&mut self.hex_str);
+        let hex_out = ui.text_field(
+            "hex",
+            Rect::new(fx + 2.0, rect.y + 102.0, 58.0, 22.0),
+            &mut hex_tmp,
+            true,
+        );
+        self.hex_str = hex_tmp;
+        if matches!(hex_out, FieldOutcome::Changed | FieldOutcome::Submitted) {
+            let s = self.hex_str.trim().trim_start_matches('#');
+            if s.len() == 6 {
+                if let Ok(v) = u32::from_str_radix(s, 16) {
+                    let mut c = self.active_color();
+                    c[0] = (v >> 16) as u8;
+                    c[1] = (v >> 8) as u8;
+                    c[2] = v as u8;
+                    self.set_active_color(c);
+                    self.sync_color_fields();
+                }
+            }
+        }
+
+        // Palette grid.
+        let py = rect.y + 136.0;
+        let cell_w = 26.0;
+        let cell_h = 18.0;
+        for (i, c) in PALETTE.iter().enumerate() {
+            let col = (i % 8) as f64;
+            let row = (i / 8) as f64;
+            let cx = x + col * (cell_w + 3.0);
+            let cy = py + row * (cell_h + 2.0);
+            let cell = Rect::new(cx, cy, cell_w, cell_h);
+            ui.fill_rgba(
+                cell,
+                (
+                    c[0] as f64 / 255.0,
+                    c[1] as f64 / 255.0,
+                    c[2] as f64 / 255.0,
+                    1.0,
+                ),
+            );
+            ui.stroke_rrect(cell, 2.0, ui.st.palette.border, 1.0);
+            if ui.pressed(&format!("pal-{i}"), cell) {
+                self.set_active_color(*c);
+                self.sync_color_fields();
+            }
+            if let Some((rx, ry)) = ui.st.right_press {
+                if cell.contains(rx, ry) && !ui.st.modal {
+                    self.secondary = *c;
+                    self.sync_color_fields();
+                }
+            }
+        }
+        let _ = ui.ctx.restore();
+    }
+
+    fn sync_color_fields(&mut self) {
+        let c = self.active_color();
+        self.hex_str = format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+        for i in 0..4 {
+            self.rgba_strs[i] = c[i].to_string();
+        }
+    }
+
+    fn draw_layers_panel(&mut self, ui: &mut Ui, rect: Rect) {
+        panel_header(ui, rect, "Layers");
+        let by = rect.y + 28.0;
+        let bh = 24.0;
+        let labels = ["+ Add", "Copy", "Delete", "Merge"];
+        let mut bx = rect.x + 6.0;
+        for (i, label) in labels.iter().enumerate() {
+            let enabled = match i {
+                2 => self.doc.layers.len() > 1,
+                3 => self.doc.active > 0,
+                _ => true,
+            };
+            if ui.tool_button(
+                &format!("layer-btn-{i}"),
+                Rect::new(bx, by, 54.0, bh),
+                label,
+                enabled,
+            ) {
+                match i {
+                    0 => {
+                        self.doc.push_history("Add Layer");
+                        let _ = self.doc.add_layer("Layer");
+                        self.mark_canvas_dirty();
+                        self.status_msg = "Layer added".into();
+                    }
+                    1 => {
+                        self.doc.push_history("Duplicate Layer");
+                        self.doc.duplicate_layer();
+                        self.mark_canvas_dirty();
+                    }
+                    2 => {
+                        self.doc.push_history("Delete Layer");
+                        self.doc.delete_layer();
+                        self.mark_canvas_dirty();
+                    }
+                    _ => {
+                        self.doc.push_history("Merge Layer Down");
+                        self.doc.merge_down();
+                        self.mark_canvas_dirty();
+                    }
+                }
+            }
+            bx += 58.0;
+        }
+        let list_y = by + bh + 6.0;
+        let opacity_row_h = 30.0;
+        let list = Rect::new(
+            rect.x + 4.0,
+            list_y,
+            rect.w - 8.0,
+            (rect.bottom() - opacity_row_h - list_y).max(0.0),
+        );
+        let row_h = 36.0;
+        let total_h = self.doc.layers.len() as f64 * row_h;
+        let max_scroll = (total_h - list.h).max(0.0);
+        if ui.hovered(list) && ui.st.wheel != 0 {
+            self.layers_scroll =
+                (self.layers_scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
+        }
+        self.layers_scroll = self.layers_scroll.clamp(0.0, max_scroll);
+        let _ = ui.ctx.save();
+        ui.ctx.rectangle(list.x, list.y, list.w, list.h);
+        let _ = ui.ctx.clip();
+        let order: Vec<usize> = (0..self.doc.layers.len()).rev().collect();
+        for (disp, idx) in order.iter().enumerate() {
+            let idx = *idx;
+            let ry = list.y + disp as f64 * row_h - self.layers_scroll;
+            if ry + row_h < list.y || ry > list.bottom() {
+                continue;
+            }
+            let row = Rect::new(list.x, ry, list.w, row_h - 3.0);
+            let is_active = idx == self.doc.active.min(self.doc.layers.len() - 1);
+            if is_active {
+                ui.fill_rrect(row, 4.0, ui.st.palette.button_down);
+            } else if ui.hovered(row) {
+                ui.fill_rrect(row, 4.0, ui.st.palette.button_hover);
+            }
+            // Thumbnail.
+            let thumb = Rect::new(row.x + 4.0, row.y + 3.0, 44.0, row.h - 6.0);
+            ui.fill_rrect(thumb, 2.0, ui.st.palette.surface);
+            if let Some(surf) = self.layer_surfaces.get(idx) {
+                let _ = ui.ctx.save();
+                ui.ctx.rectangle(thumb.x, thumb.y, thumb.w, thumb.h);
+                let _ = ui.ctx.clip();
+                let pat = cairo::SurfacePattern::create(surf);
+                pat.set_filter(cairo::Filter::Nearest);
+                ui.ctx.translate(thumb.x, thumb.y);
+                ui.ctx.scale(
+                    thumb.w / surf.width().max(1) as f64,
+                    thumb.h / surf.height().max(1) as f64,
+                );
+                let _ = ui.ctx.set_source(&pat);
+                let _ = ui.ctx.paint();
+                let _ = ui.ctx.restore();
+            }
+            ui.stroke_rrect(thumb, 2.0, ui.st.palette.border, 1.0);
+            // Name (top layer first).
+            let name = self.doc.layers[idx].name.clone();
+            let vis = self.doc.layers[idx].visible;
+            ui.text(
+                thumb.right() + 6.0,
+                ui.line_top(row, 12.0),
+                &name,
+                FontKind::Sans,
+                12.0,
+                if is_active {
+                    ui.st.palette.text
+                } else {
+                    ui.st.palette.text_dim
+                },
+            );
+            // Visibility toggle (right end; excluded from row press).
+            let vis_rect = Rect::new(row.right() - 52.0, row.y + 4.0, 48.0, row.h - 8.0);
+            let mut v = vis;
+            if ui.checkbox(&format!("layer-vis-{idx}"), vis_rect, "Vis", &mut v) {
+                self.doc.layers[idx].visible = v;
+                self.mark_canvas_dirty();
+            }
+            let click_rect = Rect::new(row.x, row.y, row.w - 56.0, row.h);
+            if ui.pressed(&format!("layer-row-{idx}"), click_rect) {
+                self.doc.active = idx;
+                self.mark_dirty();
+            }
+        }
+        let _ = ui.ctx.restore();
+        // Opacity of the active layer.
+        let oy = rect.bottom() - opacity_row_h;
+        ui.text(
+            rect.x + 8.0,
+            ui.line_top(Rect::new(rect.x, oy, 70.0, 24.0), 12.0),
+            "Opacity",
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+        if ui.st.focus.as_deref() != Some("layer-opacity") {
+            let pct = (self.doc.active_layer().opacity * 100.0).round() as i32;
+            self.opacity_str = pct.to_string();
+        }
+        let mut tmp = self.opacity_str.clone();
+        let out = ui.text_field(
+            "layer-opacity",
+            Rect::new(rect.x + 64.0, oy + 2.0, 52.0, 22.0),
+            &mut tmp,
+            true,
+        );
+        if matches!(out, FieldOutcome::Changed) {
+            self.opacity_str = tmp.clone();
+            if let Ok(p) = tmp.trim().parse::<f64>() {
+                self.doc.active_layer_mut().opacity = (p / 100.0).clamp(0.0, 1.0);
+                self.mark_canvas_dirty();
+            }
+        }
+        ui.text(
+            rect.x + 120.0,
+            ui.line_top(Rect::new(rect.x + 120.0, oy, 16.0, 24.0), 12.0),
+            "%",
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+    }
+
+    fn draw_history_panel(&mut self, ui: &mut Ui, rect: Rect) {
+        panel_header(ui, rect, "History");
+        let (labels, current) = self.doc.history_entries();
+        if self.history_seen != current as i32 {
+            self.history_seen = current as i32;
+            // Keep the current entry visible.
+            let row_h = 19.0;
+            let list_h = (rect.h - 30.0).max(0.0);
+            let cur_y = current as f64 * row_h;
+            if cur_y + row_h > self.history_scroll + list_h {
+                self.history_scroll = cur_y + row_h - list_h;
+            } else if cur_y < self.history_scroll {
+                self.history_scroll = cur_y;
+            }
+        }
+        let list = Rect::new(
+            rect.x + 4.0,
+            rect.y + 28.0,
+            rect.w - 8.0,
+            (rect.h - 32.0).max(0.0),
+        );
+        let row_h = 19.0;
+        ui.register_scroll("history", list);
+        let max_scroll = (labels.len() as f64 * row_h - list.h).max(0.0);
+        if ui.hovered(list) && ui.st.wheel != 0 {
+            self.history_scroll =
+                (self.history_scroll + ui.st.wheel as f64 * row_h * 3.0).clamp(0.0, max_scroll);
+        }
+        self.history_scroll = self.history_scroll.clamp(0.0, max_scroll);
+        let _ = ui.ctx.save();
+        ui.ctx.rectangle(list.x, list.y, list.w, list.h);
+        let _ = ui.ctx.clip();
+        for (i, label) in labels.iter().enumerate() {
+            let ry = list.y + i as f64 * row_h - self.history_scroll;
+            if ry + row_h < list.y || ry > list.bottom() {
+                continue;
+            }
+            let row = Rect::new(list.x, ry, list.w, row_h - 2.0);
+            if i == current {
+                ui.fill_rrect(row, 3.0, ui.st.palette.sel_bg);
+            } else if ui.hovered(row) {
+                ui.fill_rrect(row, 3.0, ui.st.palette.button_hover);
+            }
+            let fg = if i == current {
+                ui.st.palette.on_accent
+            } else {
+                ui.st.palette.text
+            };
+            ui.text(
+                list.x + 8.0,
+                ui.line_top(row, 12.0),
+                label,
+                FontKind::Sans,
+                12.0,
+                fg,
+            );
+            if ui.pressed(&format!("hist-{i}"), row) {
+                self.doc.goto_history(i);
+                self.history_seen = i as i32;
+                self.selection = self
+                    .selection
+                    .filter(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+                self.mark_canvas_dirty();
+                self.status_msg = format!("History: {label}");
+            }
+        }
+        let _ = ui.ctx.restore();
+    }
+
+    fn draw_status_bar(&mut self, ui: &mut Ui, rect: Rect, _title_h: f64) {
+        ui.fill(rect, ui.st.palette.panel);
+        ui.hline(rect.x, rect.right(), rect.y + 0.5, ui.st.palette.border);
+        let left = if !self.status_msg.is_empty() {
+            self.status_msg.clone()
+        } else {
+            self.tool.hint().to_string()
+        };
+        ui.text(
+            rect.x + 8.0,
+            ui.line_top(rect, 12.0),
+            &left,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+        let mid = match self.selection {
+            Some(s) => format!("Selection: {}×{} @ {},{}", s.w, s.h, s.x, s.y),
+            None => format!("{}×{}", self.doc.w, self.doc.h),
+        };
+        let mw = ui.measure(&mid, FontKind::Sans, 12.0);
+        ui.text(
+            rect.x + (rect.w - mw) / 2.0,
+            ui.line_top(rect, 12.0),
+            &mid,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+        let (px, py) = ui.st.pointer;
+        let (ix, iy) = self.screen_to_img(px, py);
+        let pos = if self.canvas_rect.contains(px, py) {
+            format!("({ix}, {iy})")
+        } else {
+            String::new()
+        };
+        let right = format!(
+            "{pos}  {}×{}  {}%",
+            self.doc.w,
+            self.doc.h,
+            (self.zoom * 100.0).round() as i32
+        );
+        let rw = ui.measure(&right, FontKind::Sans, 12.0);
+        ui.text(
+            rect.right() - rw - 10.0,
+            ui.line_top(rect, 12.0),
+            &right,
+            FontKind::Sans,
+            12.0,
+            ui.st.palette.text_dim,
+        );
+    }
+
+    fn draw_canvas(&mut self, ui: &mut Ui, rect: Rect) {
+        self.ensure_surfaces();
+        // Canvas backdrop.
+        ui.fill(
+            rect,
+            if self.dark_theme {
+                (0.16, 0.16, 0.17)
+            } else {
+                (0.78, 0.78, 0.80)
+            },
+        );
+        let (ox, oy) = self.img_origin();
+        let img_rect = Rect::new(
+            ox,
+            oy,
+            self.doc.w as f64 * self.zoom,
+            self.doc.h as f64 * self.zoom,
+        );
+
+        // Pointer handling: start/continue/finish drags. Runs after
+        // the panels so their widgets claim presses first.
+        self.canvas_pointer(ui, rect);
+
+        // Checkerboard inside the image rect.
+        let clip = intersect_rect(img_rect, rect);
+        if clip.w > 0.0 && clip.h > 0.0 {
+            let cell = 10.0;
+            let (c1, c2) = if self.dark_theme {
+                ((0.32, 0.32, 0.34), (0.22, 0.22, 0.24))
+            } else {
+                ((0.94, 0.94, 0.94), (0.76, 0.76, 0.78))
+            };
+            let ctx = ui.ctx;
+            let _ = ctx.save();
+            ctx.rectangle(clip.x, clip.y, clip.w, clip.h);
+            let _ = ctx.clip();
+            let cols = (clip.w / cell).ceil() as i32 + 1;
+            let rows = (clip.h / cell).ceil() as i32 + 1;
+            let x0 = (clip.x / cell).floor() as i32;
+            let y0 = (clip.y / cell).floor() as i32;
+            for r in 0..rows {
+                for c in 0..cols {
+                    let col = if (x0 + c + y0 + r) % 2 == 0 { c1 } else { c2 };
+                    ctx.set_source_rgb(col.0, col.1, col.2);
+                    ctx.rectangle(
+                        clip.x + c as f64 * cell - (clip.x - (x0 as f64 * cell)),
+                        clip.y + r as f64 * cell - (clip.y - (y0 as f64 * cell)),
+                        cell + 0.5,
+                        cell + 0.5,
+                    );
+                    let _ = ctx.fill();
+                }
+            }
+            let _ = ctx.restore();
+        }
+
+        // Composite image.
+        if let Some(surf) = self.composite_surface.clone() {
+            let ctx = ui.ctx;
+            let _ = ctx.save();
+            ctx.rectangle(rect.x, rect.y, rect.w, rect.h);
+            let _ = ctx.clip();
+            ctx.translate(ox, oy);
+            ctx.scale(self.zoom, self.zoom);
+            let pat = cairo::SurfacePattern::create(&surf);
+            pat.set_filter(cairo::Filter::Nearest);
+            let _ = ctx.set_source(&pat);
+            let _ = ctx.paint();
+            let _ = ctx.restore();
+        }
+        ui.stroke_rrect(img_rect, 0.0, ui.st.palette.border_strong, 1.0);
+
+        // Shape drag preview.
+        if let Some(Drag::Shape { start, cur }) = self.drag {
+            self.draw_shape_preview(ui, start, cur);
+        }
+
+        // Selection outline (dashed).
+        if let Some(sel) = self.selection {
+            let sr = img_to_screen_rect(sel, ox, oy, self.zoom);
+            let ctx = ui.ctx;
+            let _ = ctx.save();
+            ctx.set_dash(&[5.0, 4.0], 0.0);
+            ctx.set_line_width(1.0);
+            ctx.set_source_rgb(0.0, 0.0, 0.0);
+            ctx.rectangle(sr.x - 1.0, sr.y - 1.0, sr.w + 2.0, sr.h + 2.0);
+            let _ = ctx.stroke();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            ctx.rectangle(sr.x, sr.y, sr.w.max(0.0), sr.h.max(0.0));
+            let _ = ctx.stroke();
+            let _ = ctx.restore();
+        }
+
+        // Brush cursor ring.
+        let (px, py) = ui.st.pointer;
+        if rect.contains(px, py) && matches!(self.tool, Tool::Brush | Tool::Eraser | Tool::Pencil) {
+            let (ix, iy) = self.screen_to_img(px, py);
+            let r = (self.brush_size as f64 * self.zoom / 2.0).max(2.0);
+            let cx = ox + (ix as f64 + 0.5) * self.zoom;
+            let cy = oy + (iy as f64 + 0.5) * self.zoom;
+            let ctx = ui.ctx;
+            let _ = ctx.save();
+            ctx.set_line_width(1.0);
+            ctx.set_source_rgba(0.0, 0.0, 0.0, 0.7);
+            ctx.arc(cx, cy, r, 0.0, std::f64::consts::TAU);
+            let _ = ctx.stroke();
+            let _ = ctx.restore();
+        }
+    }
+
+    fn canvas_pointer(&mut self, ui: &mut Ui, rect: Rect) {
+        let (px, py) = ui.st.pointer;
+        let modal = ui.st.modal;
+        // Middle-drag pan (anywhere on the canvas).
+        if !modal && self.middle_down && self.drag.is_none() {
+            if let Some((mx, my)) = ui.st.middle_press {
+                if rect.contains(mx, my) {
+                    self.drag = Some(Drag::Pan {
+                        start_ptr: (mx, my),
+                        start_pan: self.pan,
+                    });
+                }
+            }
+        }
+        if let Some(Drag::Pan {
+            start_ptr,
+            start_pan,
+        }) = self.drag
+        {
+            if self.middle_down {
+                self.pan = (
+                    start_pan.0 + (px - start_ptr.0),
+                    start_pan.1 + (py - start_ptr.1),
+                );
+                self.mark_dirty();
+            } else {
+                self.drag = None;
+            }
+        }
+
+        // Zoom tool right-click zoom-out.
+        if self.tool == Tool::Zoom && !modal {
+            if let Some((rx, ry)) = ui.st.right_press {
+                if rect.contains(rx, ry) {
+                    self.zoom_at_pointer(rx, ry, 1.0 / 1.5);
+                    return;
+                }
+            }
+        }
+
+        let press_ok = !modal
+            && !ui.st.press_claimed
+            && !ui.st.blocked(px, py)
+            && ui.st.press.is_some_and(|(x, y)| rect.contains(x, y));
+        let (ix, iy) = self.screen_to_img(px, py);
+        let in_image = ix >= 0 && iy >= 0 && (ix as u32) < self.doc.w && (iy as u32) < self.doc.h;
+
+        // Start a drag on press.
+        if press_ok && self.drag.is_none() && self.left_down {
+            match self.tool {
+                Tool::Brush => {
+                    self.doc.push_history("Brush Stroke");
+                    self.stroke_to(ix, iy, 255, false);
+                    self.drag = Some(Drag::Stroke {
+                        last: (ix, iy),
+                        erase: false,
+                    });
+                }
+                Tool::Pencil => {
+                    self.doc.push_history("Pencil Stroke");
+                    self.stroke_to(ix, iy, 255, true);
+                    self.drag = Some(Drag::Stroke {
+                        last: (ix, iy),
+                        erase: false,
+                    });
+                }
+                Tool::Eraser => {
+                    self.doc.push_history("Eraser Stroke");
+                    self.stroke_to(ix, iy, 255, false);
+                    self.drag = Some(Drag::Stroke {
+                        last: (ix, iy),
+                        erase: true,
+                    });
+                }
+                Tool::Fill => {
+                    if in_image {
+                        self.doc.push_history("Fill with Color");
+                        let col = self.primary;
+                        let raster = &mut self.doc.active_layer_mut().raster;
+                        flood_fill(raster, ix, iy, col, 0);
+                        self.mark_canvas_dirty();
+                        self.status_msg = "Filled region".into();
+                    }
+                }
+                Tool::Picker => {
+                    if in_image {
+                        if let Some(c) = self.doc.pick(ix, iy) {
+                            if self.shift_down {
+                                self.secondary = c;
+                            } else {
+                                self.primary = c;
+                            }
+                            self.color_target_primary = !self.shift_down;
+                            self.sync_color_fields();
+                            self.status_msg =
+                                format!("Picked #{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
+                        }
+                        self.set_tool(self.prev_tool);
+                    }
+                }
+                Tool::Line | Tool::Rectangle | Tool::Ellipse => {
+                    self.drag = Some(Drag::Shape {
+                        start: (ix, iy),
+                        cur: (ix, iy),
+                    });
+                }
+                Tool::Select => {
+                    self.drag = Some(Drag::Select { start: (ix, iy) });
+                    self.selection = None;
+                }
+                Tool::Zoom => {
+                    let f = if self.alt_down { 1.0 / 1.5 } else { 1.5 };
+                    self.zoom_at_pointer(px, py, f);
+                }
+            }
+        }
+
+        // Continue a drag on motion. (Drag is Copy: snapshot it,
+        // mutate through self, then write the cursor back.)
+        if self.left_down && !press_ok {
+            match self.drag {
+                Some(Drag::Stroke { last, erase }) => {
+                    // Clamp wild excursions so stroke interpolation
+                    // stays bounded when the pointer leaves the image.
+                    let cx = ix.clamp(-64, self.doc.w as i32 + 64);
+                    let cy = iy.clamp(-64, self.doc.h as i32 + 64);
+                    self.stroke_line(last.0, last.1, cx, cy, erase);
+                    if let Some(Drag::Stroke { last: l, .. }) = &mut self.drag {
+                        *l = (cx, cy);
+                    }
+                }
+                Some(Drag::Shape { .. }) => {
+                    if let Some(Drag::Shape { cur, .. }) = &mut self.drag {
+                        *cur = (ix, iy);
+                    }
+                }
+                Some(Drag::Select { start }) => {
+                    let r = IRect::span(start.0, start.1, ix, iy).clamp(self.doc.w, self.doc.h);
+                    self.selection = if r.is_empty() { None } else { Some(r) };
+                }
+                _ => {}
+            }
+        }
+
+        // Finish on release.
+        if ui.st.release.is_some() {
+            match self.drag.take() {
+                Some(Drag::Shape { start, cur }) => {
+                    self.commit_shape(start, cur);
+                }
+                Some(Drag::Select { .. }) => {
+                    if let Some(s) = self.selection {
+                        if s.w < 2 || s.h < 2 {
+                            self.selection = None;
+                        } else {
+                            self.status_msg =
+                                format!("Selection {}×{} @ {},{}", s.w, s.h, s.x, s.y);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn stroke_to(&mut self, x: i32, y: i32, _strength: u8, pencil: bool) {
+        let size = if pencil { 1 } else { self.brush_size };
+        let mut col = if self.tool == Tool::Eraser {
+            TRANSPARENT
+        } else {
+            self.primary
+        };
+        if pencil {
+            col[3] = 255;
+        }
+        let raster = &mut self.doc.active_layer_mut().raster;
+        if self.tool == Tool::Eraser {
+            stamp_erase(raster, x, y, size, 255);
+        } else {
+            stamp(raster, x, y, size, col);
+        }
+        self.mark_canvas_dirty();
+    }
+
+    fn stroke_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, erase: bool) {
+        let size = self.brush_size;
+        let col = if erase || self.tool == Tool::Eraser {
+            TRANSPARENT
+        } else {
+            let mut c = self.primary;
+            if self.tool == Tool::Pencil {
+                c[3] = 255;
+            }
+            c
+        };
+        let size = if self.tool == Tool::Pencil && !erase {
+            1
+        } else {
+            size
+        };
+        let raster = &mut self.doc.active_layer_mut().raster;
+        if erase || self.tool == Tool::Eraser {
+            // Interpolate eraser dabs along the segment.
+            let steps = ((x1 - x0).abs().max((y1 - y0).abs()).max(1)) as f64;
+            for i in 0..=steps as i32 {
+                let t = i as f64 / steps;
+                let x = (x0 as f64 + (x1 - x0) as f64 * t).round() as i32;
+                let y = (y0 as f64 + (y1 - y0) as f64 * t).round() as i32;
+                stamp_erase(raster, x, y, size, 255);
+            }
+        } else {
+            waypaint_core::draw_line(raster, x0, y0, x1, y1, size, col);
+        }
+        self.mark_canvas_dirty();
+    }
+
+    fn commit_shape(&mut self, start: (i32, i32), cur: (i32, i32)) {
+        let (prim, sec, mode, size) = (
+            self.primary,
+            self.secondary,
+            self.shape_mode,
+            self.brush_size,
+        );
+        let label = match self.tool {
+            Tool::Line => "Line",
+            Tool::Rectangle => "Rectangle",
+            Tool::Ellipse => "Ellipse",
+            _ => "Shape",
+        };
+        self.doc.push_history(label);
+        let raster = &mut self.doc.active_layer_mut().raster;
+        match self.tool {
+            Tool::Line => {
+                waypaint_core::draw_line(raster, start.0, start.1, cur.0, cur.1, size, prim);
+            }
+            Tool::Rectangle => {
+                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                rect_shape(raster, r, mode, sec, prim, size);
+            }
+            Tool::Ellipse => {
+                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                ellipse_shape(raster, r, mode, sec, prim, size);
+            }
+            _ => {}
+        }
+        self.mark_canvas_dirty();
+        self.status_msg = format!("{label} drawn");
+    }
+
+    fn draw_shape_preview(&self, ui: &Ui, start: (i32, i32), cur: (i32, i32)) {
+        let (ox, oy) = self.img_origin();
+        let to_screen = |(x, y): (i32, i32)| {
+            (
+                ox + (x as f64 + 0.5) * self.zoom,
+                oy + (y as f64 + 0.5) * self.zoom,
+            )
+        };
+        let (x0, y0) = to_screen(start);
+        let (x1, y1) = to_screen(cur);
+        let ctx = ui.ctx;
+        let c = self.primary;
+        let _ = ctx.save();
+        ctx.set_source_rgba(
+            c[0] as f64 / 255.0,
+            c[1] as f64 / 255.0,
+            c[2] as f64 / 255.0,
+            0.85,
+        );
+        let lw = (self.brush_size as f64 * self.zoom).max(1.0);
+        ctx.set_line_width(lw);
+        match self.tool {
+            Tool::Line => {
+                ctx.move_to(x0, y0);
+                ctx.line_to(x1, y1);
+                let _ = ctx.stroke();
+            }
+            Tool::Rectangle => {
+                let (rx, ry) = (x0.min(x1), y0.min(y1));
+                let (rw, rh) = ((x1 - x0).abs(), (y1 - y0).abs());
+                if self.shape_mode != ShapeMode::Outline {
+                    let s = self.secondary;
+                    ctx.set_source_rgba(
+                        s[0] as f64 / 255.0,
+                        s[1] as f64 / 255.0,
+                        s[2] as f64 / 255.0,
+                        0.5,
+                    );
+                    ctx.rectangle(rx, ry, rw, rh);
+                    let _ = ctx.fill();
+                    ctx.set_source_rgba(
+                        c[0] as f64 / 255.0,
+                        c[1] as f64 / 255.0,
+                        c[2] as f64 / 255.0,
+                        0.85,
+                    );
+                }
+                if self.shape_mode != ShapeMode::Filled {
+                    ctx.rectangle(rx, ry, rw, rh);
+                    let _ = ctx.stroke();
+                }
+            }
+            Tool::Ellipse => {
+                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
+                let (rx, ry) = (((x1 - x0) / 2.0).abs(), ((y1 - y0) / 2.0).abs());
+                ctx.translate(cx, cy);
+                ctx.scale(rx.max(0.1), ry.max(0.1));
+                ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                if self.shape_mode != ShapeMode::Outline {
+                    let s = self.secondary;
+                    ctx.set_source_rgba(
+                        s[0] as f64 / 255.0,
+                        s[1] as f64 / 255.0,
+                        s[2] as f64 / 255.0,
+                        0.5,
+                    );
+                    let _ = ctx.fill();
+                }
+                if self.shape_mode != ShapeMode::Filled {
+                    ctx.set_source_rgba(
+                        c[0] as f64 / 255.0,
+                        c[1] as f64 / 255.0,
+                        c[2] as f64 / 255.0,
+                        0.85,
+                    );
+                    ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+                    let _ = ctx.stroke();
+                }
+            }
+            _ => {}
+        }
+        let _ = ctx.restore();
+    }
+
+    fn draw_titlebar(&mut self, ui: &mut Ui, w: f64, h: f64) -> f64 {
+        let r = Rect::new(0.0, 0.0, w, TITLE_H);
+        ui.fill(r, ui.st.palette.window);
+        ui.hline(0.0, w, r.bottom() - 0.5, ui.st.palette.border);
+        let bw = 36.0;
+        let buttons = [
+            ("csd-min", Rect::new(w - 3.0 * bw, 0.0, bw, TITLE_H)),
+            ("csd-max", Rect::new(w - 2.0 * bw, 0.0, bw, TITLE_H)),
+            ("csd-close", Rect::new(w - bw, 0.0, bw, TITLE_H)),
+        ];
+        for (id, rect) in buttons {
+            let hovered = ui.hovered(rect);
+            if hovered {
+                let col = if id == "csd-close" {
+                    (0.85, 0.25, 0.25)
+                } else {
+                    ui.st.palette.button_hover
+                };
+                ui.fill(rect, col);
+            }
+            let c = if hovered && id == "csd-close" {
+                (1.0, 1.0, 1.0)
+            } else {
+                ui.st.palette.text
+            };
+            ui.ctx.set_source_rgb(c.0, c.1, c.2);
+            ui.ctx.set_line_width(1.3);
+            let cx = rect.x + rect.w / 2.0;
+            let cy = rect.y + rect.h / 2.0;
+            match id {
+                "csd-min" => {
+                    ui.ctx.move_to(cx - 5.0, cy + 4.0);
+                    ui.ctx.line_to(cx + 5.0, cy + 4.0);
+                }
+                "csd-max" => {
+                    if self.toplevel_maximized {
+                        ui.ctx.rectangle(cx - 4.5, cy - 4.5, 7.5, 7.5);
+                        ui.ctx.rectangle(cx - 1.5, cy - 1.5, 7.5, 7.5);
+                    } else {
+                        ui.ctx.rectangle(cx - 5.0, cy - 4.5, 10.0, 9.0);
+                    }
+                }
+                _ => {
+                    ui.ctx.move_to(cx - 5.0, cy - 5.0);
+                    ui.ctx.line_to(cx + 5.0, cy + 5.0);
+                    ui.ctx.move_to(cx + 5.0, cy - 5.0);
+                    ui.ctx.line_to(cx - 5.0, cy + 5.0);
+                }
+            }
+            let _ = ui.ctx.stroke();
+            if ui.clickable(id, rect) {
+                match id {
+                    "csd-min" => {
+                        if let Some(tl) = self.toplevel.as_ref() {
+                            tl.set_minimized();
+                        }
+                    }
+                    "csd-max" => self.toggle_maximized(),
+                    _ => self.request_exit(),
+                }
+            }
+        }
+        let title = self.window_title();
+        let tw = ui.measure(&title, FontKind::Sans, 13.0);
+        ui.text(
+            ((w - tw) / 2.0).max(8.0),
+            ui.line_top(r, 13.0),
+            &title,
+            FontKind::Sans,
+            13.0,
+            ui.st.palette.text,
+        );
+        if let Some((px, py)) = ui.st.press {
+            if !ui.st.press_claimed && !ui.st.modal {
+                let edge = 8.0;
+                let (left, right, top, bottom) =
+                    (px < edge, px > w - edge, py < edge, py > h - edge);
+                use wayland_protocols::xdg::shell::client::xdg_toplevel::ResizeEdge;
+                let edges = match (left, right, top, bottom) {
+                    (true, _, true, _) => Some(ResizeEdge::TopLeft),
+                    (_, true, true, _) => Some(ResizeEdge::TopRight),
+                    (true, _, _, true) => Some(ResizeEdge::BottomLeft),
+                    (_, true, _, true) => Some(ResizeEdge::BottomRight),
+                    (true, _, _, _) => Some(ResizeEdge::Left),
+                    (_, true, _, _) => Some(ResizeEdge::Right),
+                    (_, _, true, _) => Some(ResizeEdge::Top),
+                    (_, _, _, true) => Some(ResizeEdge::Bottom),
+                    _ => None,
+                };
+                if let Some(edges) = edges {
+                    if !self.toplevel_maximized {
+                        ui.st.press_claimed = true;
+                        if let (Some(tl), Some(seat)) = (self.toplevel.as_ref(), self.seat.as_ref())
+                        {
+                            tl.resize(seat, self.serial, edges);
+                        }
+                    }
+                } else if r.contains(px, py) {
+                    ui.st.press_claimed = true;
+                    if self.press_double {
+                        self.press_double = false;
+                        self.toggle_maximized();
+                    } else if !self.toplevel_maximized {
+                        if let (Some(tl), Some(seat)) = (self.toplevel.as_ref(), self.seat.as_ref())
+                        {
+                            tl._move(seat, self.serial);
+                        }
+                    }
+                }
+            }
+        }
+        TITLE_H
+    }
+
+    // ---- dialogs ----
+
+    /// Returns true while the dialog stays open.
+    fn draw_dialog(
+        &mut self,
+        ui: &mut Ui,
+        dlg: &mut Dialog,
+        win: Rect,
+        actions: &mut Vec<Action>,
+    ) -> bool {
+        match dlg {
+            Dialog::New { w: ws, h: hs, bg } => {
+                let (content, x_clicked) = ui.dialog(win, "New Image", 340.0, 216.0);
+                let mut y = content.y + 4.0;
+                let row = |ui: &mut Ui,
+                           label: &str,
+                           id: &str,
+                           val: &mut String,
+                           y: &mut f64|
+                 -> FieldOutcome {
+                    ui.text(
+                        content.x,
+                        ui.line_top(Rect::new(content.x, *y, 90.0, 26.0), 13.0),
+                        label,
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                    let out =
+                        ui.text_field(id, Rect::new(content.x + 96.0, *y, 110.0, 26.0), val, true);
+                    *y += 34.0;
+                    out
+                };
+                let ow = row(ui, "Width:", "new-w", ws, &mut y);
+                let oh = row(ui, "Height:", "new-h", hs, &mut y);
+                ui.text(
+                    content.x,
+                    ui.line_top(Rect::new(content.x, y, 90.0, 26.0), 13.0),
+                    "Background:",
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                ui.combo(
+                    "new-bg",
+                    Rect::new(content.x + 96.0, y + 1.0, 150.0, 24.0),
+                    bg,
+                    &[
+                        "Transparent".to_string(),
+                        "White".to_string(),
+                        "Black".to_string(),
+                    ],
+                );
+                y += 40.0;
+                let mut close = x_clicked;
+                let submit =
+                    matches!(ow, FieldOutcome::Submitted) || matches!(oh, FieldOutcome::Submitted);
+                if matches!(ow, FieldOutcome::Cancelled) || matches!(oh, FieldOutcome::Cancelled) {
+                    close = true;
+                }
+                if ui.button(
+                    "dlg-cancel",
+                    Rect::new(content.right() - 172.0, y, 80.0, 28.0),
+                    "Cancel",
+                    true,
+                ) {
+                    close = true;
+                }
+                if submit
+                    || ui.button(
+                        "dlg-ok",
+                        Rect::new(content.right() - 84.0, y, 80.0, 28.0),
+                        "Create",
+                        true,
+                    )
+                {
+                    actions.push(Action::NewConfirm {
+                        w: ws.clone(),
+                        h: hs.clone(),
+                        bg: bg.clone(),
+                    });
+                    close = true;
+                }
+                !close
+            }
+            Dialog::Resize { w: ws, h: hs } => {
+                let (content, x_clicked) = ui.dialog(win, "Resize Canvas", 320.0, 182.0);
+                let cur = format!("{} × {}", self.doc.w, self.doc.h);
+                ui.text(
+                    content.x,
+                    content.y + 2.0,
+                    &cur,
+                    FontKind::Sans,
+                    12.0,
+                    ui.st.palette.text_dim,
+                );
+                let mut y = content.y + 28.0;
+                let ow = {
+                    ui.text(
+                        content.x,
+                        ui.line_top(Rect::new(content.x, y, 90.0, 26.0), 13.0),
+                        "Width:",
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                    let o = ui.text_field(
+                        "rsz-w",
+                        Rect::new(content.x + 96.0, y, 110.0, 26.0),
+                        ws,
+                        true,
+                    );
+                    y += 34.0;
+                    o
+                };
+                let oh = {
+                    ui.text(
+                        content.x,
+                        ui.line_top(Rect::new(content.x, y, 90.0, 26.0), 13.0),
+                        "Height:",
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                    let o = ui.text_field(
+                        "rsz-h",
+                        Rect::new(content.x + 96.0, y, 110.0, 26.0),
+                        hs,
+                        true,
+                    );
+                    o
+                };
+                y += 40.0;
+                let mut close = x_clicked
+                    || matches!(ow, FieldOutcome::Cancelled)
+                    || matches!(oh, FieldOutcome::Cancelled);
+                if ui.button(
+                    "dlg-cancel",
+                    Rect::new(content.right() - 172.0, y, 80.0, 28.0),
+                    "Cancel",
+                    true,
+                ) {
+                    close = true;
+                }
+                if matches!(ow, FieldOutcome::Submitted)
+                    || matches!(oh, FieldOutcome::Submitted)
+                    || ui.button(
+                        "dlg-ok",
+                        Rect::new(content.right() - 84.0, y, 80.0, 28.0),
+                        "Resize",
+                        true,
+                    )
+                {
+                    actions.push(Action::ResizeConfirm {
+                        w: ws.clone(),
+                        h: hs.clone(),
+                    });
+                    close = true;
+                }
+                !close
+            }
+            Dialog::About => {
+                let (content, mut close) = ui.dialog(win, "About Waypaint", 380.0, 190.0);
+                let lines = [
+                    "Waypaint 0.1.0",
+                    "A minimal Paint.NET-style raster editor",
+                    "for Wayland (Rust + Cairo, no toolkit).",
+                    "",
+                    "Tools: Select, Brush, Pencil, Eraser, Fill,",
+                    "Picker, Line, Rectangle, Ellipse, Zoom.",
+                    "Crop: select, then Image > Crop to Selection.",
+                    "Pasting a bigger image grows the canvas.",
+                ];
+                for (i, line) in lines.iter().enumerate() {
+                    ui.text(
+                        content.x + 4.0,
+                        content.y + 4.0 + i as f64 * 18.0,
+                        line,
+                        FontKind::Sans,
+                        13.0,
+                        ui.st.palette.text,
+                    );
+                }
+                if ui.button(
+                    "dlg-ok",
+                    Rect::new(content.right() - 84.0, content.bottom() - 36.0, 80.0, 28.0),
+                    "OK",
+                    true,
+                ) {
+                    close = true;
+                }
+                !close
+            }
+            Dialog::Message(text) => {
+                let (content, mut close) = ui.dialog(win, "Waypaint", 380.0, 150.0);
+                ui.text(
+                    content.x + 4.0,
+                    content.y + 8.0,
+                    text,
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                if ui.button(
+                    "dlg-ok",
+                    Rect::new(content.right() - 84.0, content.bottom() - 36.0, 80.0, 28.0),
+                    "OK",
+                    true,
+                ) {
+                    close = true;
+                }
+                !close
+            }
+            Dialog::Confirm { text, .. } => {
+                let (content, mut close) = ui.dialog(win, "Unsaved Changes", 380.0, 160.0);
+                ui.text(
+                    content.x + 4.0,
+                    content.y + 8.0,
+                    text,
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                let by = content.bottom() - 36.0;
+                if ui.button(
+                    "cf-save",
+                    Rect::new(content.x, by, 110.0, 28.0),
+                    "Save",
+                    true,
+                ) {
+                    actions.push(Action::ConfirmSave);
+                    close = true;
+                }
+                if ui.button(
+                    "cf-discard",
+                    Rect::new(content.x + 118.0, by, 110.0, 28.0),
+                    "Discard",
+                    true,
+                ) {
+                    actions.push(Action::ConfirmDiscard);
+                    close = true;
+                }
+                if ui.button(
+                    "cf-cancel",
+                    Rect::new(content.right() - 84.0, by, 80.0, 28.0),
+                    "Cancel",
+                    true,
+                ) {
+                    actions.push(Action::ConfirmCancel);
+                    close = true;
+                }
+                !close
+            }
+        }
+    }
+
+    // ---- actions ----
+
+    pub fn request_exit(&mut self) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if self.doc.dirty {
+            self.dialog = Some(Dialog::Confirm {
+                text: "Save changes before exiting?".to_string(),
+                pending: Pending::Exit,
+            });
+        } else {
+            self.running = false;
+        }
+        self.mark_dirty();
+    }
+
+    fn confirm_if_dirty(&mut self, pending: Pending, what: &str) -> bool {
+        if self.doc.dirty {
+            self.dialog = Some(Dialog::Confirm {
+                text: format!("Save changes before {what}?"),
+                pending,
+            });
+            self.mark_dirty();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn open_path(&mut self, path: PathBuf) {
+        match waypaint_core::load_raster(&path) {
+            Ok(r) => {
+                self.doc = Document::from_raster(r, Some(path.clone()));
+                self.reset_view_after_doc_change();
+                self.status_msg = format!("Opened {}", path.display());
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Message(format!("Cannot open image:\n{e}")));
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn save_as_new(&mut self) -> bool {
+        let name = self
+            .doc
+            .path
+            .as_ref()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "untitled.png".to_string());
+        let picked = rfd::FileDialog::new()
+            .set_title("Save As")
+            .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif"])
+            .set_file_name(&name)
+            .save_file();
+        match picked {
+            Some(p) => self.save_to(p),
+            None => false,
+        }
+    }
+
+    fn save_to(&mut self, path: PathBuf) -> bool {
+        let raster = self.doc.composite();
+        match waypaint_core::save_raster(&path, &raster) {
+            Ok(()) => {
+                self.doc.path = Some(path.clone());
+                self.doc.dirty = false;
+                self.status_msg = format!("Saved {}", path.display());
+                true
+            }
+            Err(e) => {
+                self.dialog = Some(Dialog::Message(format!("Cannot save image:\n{e}")));
+                false
+            }
+        }
+    }
+
+    fn save_document(&mut self) -> bool {
+        match self.doc.path.clone() {
+            Some(p) => self.save_to(p),
+            None => self.save_as_new(),
+        }
+    }
+
+    fn proceed_pending(&mut self, pending: Pending) {
+        match pending {
+            Pending::Exit => self.running = false,
+            Pending::New => self.open_new_dialog(),
+            Pending::OpenPath(p) => self.open_path(p),
+        }
+    }
+
+    fn open_new_dialog(&mut self) {
+        self.dialog = Some(Dialog::New {
+            w: "800".to_string(),
+            h: "600".to_string(),
+            bg: "White".to_string(),
+        });
+        self.ui.focus_field("new-w", 3, true);
+        self.mark_dirty();
+    }
+
+    fn do_action(&mut self, action: Action) {
+        match action {
+            Action::New => {
+                if !self.confirm_if_dirty(Pending::New, "creating a new image") {
+                    self.open_new_dialog();
+                }
+            }
+            Action::Open => {
+                let picked = rfd::FileDialog::new()
+                    .set_title("Open Image")
+                    .add_filter("Images", &["png", "jpg", "jpeg", "bmp", "gif"])
+                    .pick_file();
+                if let Some(p) = picked {
+                    if !self.confirm_if_dirty(Pending::OpenPath(p.clone()), "opening an image") {
+                        self.open_path(p);
+                    }
+                }
+            }
+            Action::Save => {
+                let _ = self.save_document();
+            }
+            Action::SaveAs => {
+                let _ = self.save_as_new();
+            }
+            Action::Exit => self.request_exit(),
+            Action::Undo => {
+                if let Some(label) = self.doc.undo() {
+                    self.selection = self
+                        .selection
+                        .filter(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
+                    self.mark_canvas_dirty();
+                    self.status_msg = format!("Undid: {label}");
+                }
+            }
+            Action::Redo => {
+                if let Some(label) = self.doc.redo() {
+                    self.mark_canvas_dirty();
+                    self.status_msg = format!("Redid: {label}");
+                }
+            }
+            Action::Copy => self.copy_image(),
+            Action::Paste => self.paste_image(),
+            Action::CropToSelection => self.crop_to_selection(),
+            Action::ClearSelection => self.clear_selection(),
+            Action::Resize => {
+                self.dialog = Some(Dialog::Resize {
+                    w: self.doc.w.to_string(),
+                    h: self.doc.h.to_string(),
+                });
+                self.ui
+                    .focus_field("rsz-w", self.doc.w.to_string().len(), true);
+            }
+            Action::FlipHorizontal => {
+                self.doc.push_history("Flip Horizontal");
+                self.doc.flip_horizontal();
+                self.mark_canvas_dirty();
+            }
+            Action::FlipVertical => {
+                self.doc.push_history("Flip Vertical");
+                self.doc.flip_vertical();
+                self.mark_canvas_dirty();
+            }
+            Action::Rotate90 => {
+                self.doc.push_history("Rotate 90° Clockwise");
+                self.doc.rotate90_cw();
+                self.selection = None;
+                self.mark_canvas_dirty();
+                self.fit_to_window();
+            }
+            Action::AddLayer => {
+                self.doc.push_history("Add Layer");
+                let _ = self.doc.add_layer("Layer");
+                self.mark_canvas_dirty();
+            }
+            Action::DuplicateLayer => {
+                self.doc.push_history("Duplicate Layer");
+                self.doc.duplicate_layer();
+                self.mark_canvas_dirty();
+            }
+            Action::DeleteLayer => {
+                self.doc.push_history("Delete Layer");
+                self.doc.delete_layer();
+                self.mark_canvas_dirty();
+            }
+            Action::MergeDown => {
+                self.doc.push_history("Merge Layer Down");
+                self.doc.merge_down();
+                self.mark_canvas_dirty();
+            }
+            Action::ZoomIn => self.zoom_center(1.5),
+            Action::ZoomOut => self.zoom_center(1.0 / 1.5),
+            Action::Zoom100 => {
+                let f = 1.0 / self.zoom;
+                self.zoom_center(f);
+            }
+            Action::ZoomFit => self.fit_to_window(),
+            Action::ToggleDark => {
+                self.dark_theme = !self.dark_theme;
+            }
+            Action::About => {
+                self.dialog = Some(Dialog::About);
+            }
+            Action::NewConfirm { w, h, bg } => {
+                let nw = w.trim().parse::<u32>().unwrap_or(800).clamp(1, 8192);
+                let nh = h.trim().parse::<u32>().unwrap_or(600).clamp(1, 8192);
+                let background = match bg.as_str() {
+                    "White" => Some(WHITE),
+                    "Black" => Some([0, 0, 0, 255]),
+                    _ => None,
+                };
+                self.doc = Document::new(nw, nh, background);
+                self.reset_view_after_doc_change();
+                self.status_msg = format!("New image {nw}×{nh}");
+            }
+            Action::ResizeConfirm { w, h } => {
+                let nw = w.trim().parse::<u32>().unwrap_or(self.doc.w).clamp(1, 8192);
+                let nh = h.trim().parse::<u32>().unwrap_or(self.doc.h).clamp(1, 8192);
+                self.doc.push_history("Resize Canvas");
+                self.doc.resize_canvas(nw, nh);
+                self.selection = self.selection.filter(|s| !s.clamp(nw, nh).is_empty());
+                self.mark_canvas_dirty();
+                self.status_msg = format!("Canvas resized to {nw}×{nh}");
+            }
+            Action::ConfirmSave => {
+                let pending = match &self.dialog {
+                    Some(Dialog::Confirm { pending, .. }) => Some(pending.clone()),
+                    _ => None,
+                };
+                self.dialog = None;
+                if self.save_document() {
+                    if let Some(p) = pending {
+                        self.proceed_pending(p);
+                    }
+                }
+            }
+            Action::ConfirmDiscard => {
+                let pending = match &self.dialog {
+                    Some(Dialog::Confirm { pending, .. }) => Some(pending.clone()),
+                    _ => None,
+                };
+                self.dialog = None;
+                if let Some(p) = pending {
+                    self.proceed_pending(p);
+                }
+            }
+            Action::ConfirmCancel => {
+                self.dialog = None;
+                self.after_save = None;
+            }
+        }
+        self.mark_dirty();
+    }
+
+    fn crop_to_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let r = sel.clamp(self.doc.w, self.doc.h);
+        if r.is_empty() {
+            return;
+        }
+        self.doc.push_history("Crop to Selection");
+        self.doc.crop(r);
+        self.selection = None;
+        self.mark_canvas_dirty();
+        self.fit_to_window();
+        self.status_msg = format!("Cropped to {}×{}", r.w, r.h);
+        self.mark_dirty();
+    }
+
+    fn clear_selection(&mut self) {
+        let Some(sel) = self.selection else { return };
+        let r = sel.clamp(self.doc.w, self.doc.h);
+        if r.is_empty() {
+            return;
+        }
+        self.doc.push_history("Clear Selection");
+        self.doc.with_raster_mut(|raster| {
+            for y in r.y..r.bottom() {
+                for x in r.x..r.right() {
+                    raster.set(x, y, TRANSPARENT);
+                }
+            }
+        });
+        self.mark_canvas_dirty();
+        self.status_msg = "Selection cleared".into();
+    }
+
+    fn copy_image(&mut self) {
+        let raster = match self.selection {
+            Some(sel) => {
+                let r = sel.clamp(self.doc.w, self.doc.h);
+                if r.is_empty() {
+                    self.doc.composite()
+                } else {
+                    self.doc.composite().crop(r)
+                }
+            }
+            None => self.doc.composite(),
+        };
+        match waypaint_core::encode_png(&raster) {
+            Ok(bytes) => {
+                if let Some(qh) = self.qh_stored.clone() {
+                    self.set_clipboard_image(&qh, bytes);
+                    self.status_msg = format!("Copied {}×{} image", raster.w, raster.h);
+                }
+            }
+            Err(e) => self.status_msg = format!("Copy failed: {e}"),
+        }
+        self.mark_dirty();
+    }
+
+    fn paste_image(&mut self) {
+        let Some(conn) = self.conn_stored.clone() else {
+            return;
+        };
+        let Some(bytes) = self.clipboard_image(&conn) else {
+            self.status_msg = "Clipboard has no image".into();
+            self.mark_dirty();
+            return;
+        };
+        match waypaint_core::decode_bytes(&bytes) {
+            Ok(src) => {
+                let (pw, ph) = (src.w, src.h);
+                let (ow, oh) = (self.doc.w, self.doc.h);
+                // Centre the paste; Document::paste grows the
+                // canvas (all directions) when it does not fit.
+                let ox = (self.doc.w as i32 - pw as i32) / 2;
+                let oy = (self.doc.h as i32 - ph as i32) / 2;
+                self.doc.push_history("Paste");
+                self.doc.paste(&src, ox, oy, "Pasted Layer");
+                self.selection = None;
+                self.mark_canvas_dirty();
+                if self.doc.w != ow || self.doc.h != oh {
+                    self.fit_to_window();
+                    self.status_msg = format!(
+                        "Pasted {pw}×{ph}: canvas expanded {ow}×{oh} -> {}×{}",
+                        self.doc.w, self.doc.h
+                    );
+                } else {
+                    self.status_msg = format!("Pasted {pw}×{ph}");
+                }
+            }
+            Err(e) => {
+                self.status_msg = format!("Paste failed: {e}");
+            }
+        }
+        self.mark_dirty();
+    }
+
+    // ---- keyboard ----
+
+    pub fn on_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool, _utf8: &str) {
+        // Dialogs without a focused field: Esc/Return close them.
+        if self.dialog.is_some() && self.ui.focus.is_none() {
+            match sym {
+                KEY_Escape => self.dialog = None,
+                KEY_Return | KEY_KP_Enter => {
+                    if matches!(self.dialog, Some(Dialog::About) | Some(Dialog::Message(_))) {
+                        self.dialog = None;
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+        // Open-menu keyboard navigation.
+        if self.ui.open_menu.is_some() && !ctrl && !alt {
+            match sym {
+                KEY_Escape => {
+                    self.ui.open_menu = None;
+                    self.ui.open_submenu = None;
+                    self.ui.menu_sel = None;
+                }
+                KEY_Up | KEY_Down => {
+                    let menus = self.build_menus();
+                    if let Some(open) = self.ui.open_menu.clone() {
+                        if let Some(menu) = menus.iter().find(|m| m.label == open) {
+                            let enabled: Vec<usize> = menu
+                                .items
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, it)| {
+                                    matches!(it, MenuItem::Action { enabled: true, .. })
+                                })
+                                .map(|(i, _)| i)
+                                .collect();
+                            if !enabled.is_empty() {
+                                let cur = self.ui.menu_sel;
+                                let next = if sym == KEY_Down {
+                                    enabled
+                                        .iter()
+                                        .copied()
+                                        .find(|i| Some(*i) > cur)
+                                        .unwrap_or(enabled[0])
+                                } else {
+                                    enabled
+                                        .iter()
+                                        .rev()
+                                        .copied()
+                                        .find(|i| Some(*i) < cur)
+                                        .unwrap_or(*enabled.last().unwrap())
+                                };
+                                self.ui.menu_sel = Some(next);
+                            }
+                        }
+                    }
+                }
+                KEY_Return | KEY_KP_Enter => {
+                    let menus = self.build_menus();
+                    if let (Some(open), Some(sel)) = (self.ui.open_menu.clone(), self.ui.menu_sel) {
+                        if let Some(menu) = menus.iter().find(|m| m.label == open) {
+                            if let Some(MenuItem::Action { label, .. }) = menu.items.get(sel) {
+                                let hit = MenuHit {
+                                    path: vec![open.clone(), label.clone()],
+                                };
+                                self.ui.open_menu = None;
+                                self.ui.menu_sel = None;
+                                if let Some(a) = action_from_path(&hit) {
+                                    self.do_action(a);
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+
+        if ctrl {
+            // Shifted chords report the uppercase keysym (KEY_S,
+            // not KEY_s), so both cases must match.
+            match sym {
+                KEY_z | KEY_Z if shift => self.do_action(Action::Redo),
+                KEY_z | KEY_Z => self.do_action(Action::Undo),
+                KEY_y | KEY_Y => self.do_action(Action::Redo),
+                KEY_s | KEY_S if shift => self.do_action(Action::SaveAs),
+                KEY_s | KEY_S => self.do_action(Action::Save),
+                KEY_o | KEY_O => self.do_action(Action::Open),
+                KEY_n | KEY_N => self.do_action(Action::New),
+                KEY_q | KEY_Q => self.request_exit(),
+                KEY_c | KEY_C => self.copy_image(),
+                KEY_v | KEY_V => self.paste_image(),
+                KEY_x | KEY_X if shift => self.crop_to_selection(),
+                KEY_a | KEY_A => {
+                    self.selection = Some(IRect::new(0, 0, self.doc.w, self.doc.h));
+                    self.status_msg = "Selected whole canvas".into();
+                }
+                KEY_equal | KEY_KP_Add => self.zoom_center(1.25),
+                KEY_minus | KEY_KP_Subtract => self.zoom_center(1.0 / 1.25),
+                KEY_0 => self.zoom_center(1.0 / self.zoom),
+                KEY_f | KEY_F if shift => self.fit_to_window(),
+                _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+        if alt {
+            return;
+        }
+        match sym {
+            KEY_Escape => {
+                self.selection = None;
+                self.drag = None;
+            }
+            KEY_Delete | KEY_BackSpace => self.clear_selection(),
+            KEY_bracketleft => {
+                self.brush_size = self.brush_size.saturating_sub(1).max(1);
+                self.brush_str = self.brush_size.to_string();
+            }
+            KEY_bracketright => {
+                self.brush_size = (self.brush_size + 1).min(128);
+                self.brush_str = self.brush_size.to_string();
+            }
+            KEY_x => {
+                std::mem::swap(&mut self.primary, &mut self.secondary);
+                self.sync_color_fields();
+            }
+            KEY_m | KEY_v => self.set_tool(Tool::Select),
+            KEY_b => self.set_tool(Tool::Brush),
+            KEY_p => self.set_tool(Tool::Pencil),
+            KEY_e => self.set_tool(Tool::Eraser),
+            KEY_g => self.set_tool(Tool::Fill),
+            KEY_i => self.set_tool(Tool::Picker),
+            KEY_l => self.set_tool(Tool::Line),
+            KEY_r => self.set_tool(Tool::Rectangle),
+            KEY_u => self.set_tool(Tool::Ellipse),
+            KEY_z => self.set_tool(Tool::Zoom),
+            _ => {}
+        }
+        self.mark_dirty();
+    }
+}
+
+fn action_from_path(hit: &MenuHit) -> Option<Action> {
+    let label = hit.path.get(1)?.as_str();
+    Some(match label {
+        "New..." => Action::New,
+        "Open..." => Action::Open,
+        "Save" => Action::Save,
+        "Save As..." => Action::SaveAs,
+        "Exit" => Action::Exit,
+        "Undo" => Action::Undo,
+        "Redo" => Action::Redo,
+        "Copy" => Action::Copy,
+        "Paste" => Action::Paste,
+        "Crop to Selection" => Action::CropToSelection,
+        "Clear Selection" => Action::ClearSelection,
+        "Resize Canvas..." => Action::Resize,
+        "Flip Horizontal" => Action::FlipHorizontal,
+        "Flip Vertical" => Action::FlipVertical,
+        "Rotate 90° Clockwise" => Action::Rotate90,
+        "Add Layer" => Action::AddLayer,
+        "Duplicate Layer" => Action::DuplicateLayer,
+        "Delete Layer" => Action::DeleteLayer,
+        "Merge Layer Down" => Action::MergeDown,
+        "Zoom In" => Action::ZoomIn,
+        "Zoom Out" => Action::ZoomOut,
+        "Zoom 100%" => Action::Zoom100,
+        "Zoom to Fit" => Action::ZoomFit,
+        "Dark Theme" => Action::ToggleDark,
+        "About Waypaint" => Action::About,
+        _ => return None,
+    })
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    let x0 = a.x.max(b.x);
+    let y0 = a.y.max(b.y);
+    let x1 = a.right().min(b.right());
+    let y1 = a.bottom().min(b.bottom());
+    Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
+}
+
+fn img_to_screen_rect(r: IRect, ox: f64, oy: f64, zoom: f64) -> Rect {
+    Rect::new(
+        ox + r.x as f64 * zoom,
+        oy + r.y as f64 * zoom,
+        r.w as f64 * zoom,
+        r.h as f64 * zoom,
+    )
+}
+
+/// Tiny line icons for the Tools panel (drawn, like waypad's).
+fn draw_tool_glyph(ui: &Ui, tool: Tool, r: Rect, rgb: waygui::Rgb) {
+    let ctx = ui.ctx;
+    let _ = ctx.save();
+    ctx.new_path();
+    ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
+    ctx.set_line_width(1.4);
+    ctx.set_line_cap(cairo::LineCap::Round);
+    ctx.set_line_join(cairo::LineJoin::Round);
+    let cx = r.x + r.w / 2.0;
+    let cy = r.y + r.h / 2.0;
+    match tool {
+        Tool::Select => {
+            ctx.set_dash(&[3.0, 2.0], 0.0);
+            ctx.rectangle(r.x + 3.0, r.y + 3.0, r.w - 6.0, r.h - 6.0);
+            let _ = ctx.stroke();
+            ctx.set_dash(&[], 0.0);
+            for (hx, hy) in [(r.x + 3.0, r.y + 3.0), (r.right() - 3.0, r.bottom() - 3.0)] {
+                ctx.rectangle(hx - 2.0, hy - 2.0, 4.0, 4.0);
+                let _ = ctx.fill();
+            }
+        }
+        Tool::Brush => {
+            ctx.set_line_width(3.0);
+            ctx.move_to(cx - 6.0, cy + 6.0);
+            ctx.line_to(cx + 3.0, cy - 3.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 3.0, cy - 3.0);
+            ctx.line_to(cx + 7.0, cy - 7.0);
+            ctx.line_to(cx + 7.0, cy - 2.0);
+            ctx.close_path();
+            let _ = ctx.fill();
+        }
+        Tool::Pencil => {
+            ctx.move_to(cx - 7.0, cy + 7.0);
+            ctx.line_to(cx + 4.0, cy - 4.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 4.0, cy - 4.0);
+            ctx.line_to(cx + 7.0, cy - 7.0);
+            let _ = ctx.stroke();
+        }
+        Tool::Eraser => {
+            ctx.save().ok();
+            ctx.translate(cx, cy);
+            ctx.rotate(-0.6);
+            ctx.rectangle(-7.0, -4.0, 14.0, 8.0);
+            let _ = ctx.stroke();
+            let _ = ctx.restore();
+        }
+        Tool::Fill => {
+            // Tipped bucket + drop.
+            ctx.move_to(cx - 7.0, cy - 6.0);
+            ctx.line_to(cx + 2.0, cy - 8.0);
+            ctx.line_to(cx + 6.0, cy + 1.0);
+            ctx.line_to(cx - 3.0, cy + 3.0);
+            ctx.close_path();
+            let _ = ctx.stroke();
+            ctx.arc(cx + 5.0, cy + 6.0, 2.2, 0.0, std::f64::consts::TAU);
+            let _ = ctx.fill();
+        }
+        Tool::Picker => {
+            ctx.move_to(cx - 7.0, cy + 7.0);
+            ctx.line_to(cx + 2.0, cy - 2.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 2.0, cy - 2.0);
+            ctx.line_to(cx + 7.0, cy - 7.0);
+            ctx.line_to(cx + 5.0, cy - 8.0);
+            ctx.line_to(cx - 1.0, cy - 2.0);
+            ctx.close_path();
+            let _ = ctx.fill();
+        }
+        Tool::Line => {
+            ctx.move_to(cx - 7.0, cy + 7.0);
+            ctx.line_to(cx + 7.0, cy - 7.0);
+            let _ = ctx.stroke();
+        }
+        Tool::Rectangle => {
+            ctx.rectangle(cx - 7.0, cy - 5.0, 14.0, 10.0);
+            let _ = ctx.stroke();
+        }
+        Tool::Ellipse => {
+            ctx.save().ok();
+            ctx.translate(cx, cy);
+            ctx.scale(7.0, 5.0);
+            ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
+            let _ = ctx.stroke();
+            let _ = ctx.restore();
+        }
+        Tool::Zoom => {
+            ctx.arc(cx - 2.0, cy - 2.0, 5.0, 0.0, std::f64::consts::TAU);
+            let _ = ctx.stroke();
+            ctx.move_to(cx + 1.5, cy + 1.5);
+            ctx.line_to(cx + 7.0, cy + 7.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 5.0, cy - 2.0);
+            ctx.line_to(cx + 1.0, cy - 2.0);
+            ctx.move_to(cx - 2.0, cy - 5.0);
+            ctx.line_to(cx - 2.0, cy + 1.0);
+            let _ = ctx.stroke();
+        }
+    }
+    let _ = ctx.restore();
+}
+
+// FieldOutcome is re-used via pattern matching in dialogs; keep
+// blend_over referenced for the (future) soft-brush path.
+#[allow(dead_code)]
+fn _unused_blend(c: Color) -> Color {
+    blend_over(c, c)
+}
+
+// Silence unused UiState import warnings for the taken-state dance.
+#[allow(dead_code)]
+type _UiStateAlias = UiState;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // xkb keysyms used below (values from keysyms.h).
+    const K_A: u32 = 0x61;
+    const K_B: u32 = 0x62;
+    const K_E: u32 = 0x65;
+    const K_G: u32 = 0x67;
+    const K_I: u32 = 0x69;
+    const K_M: u32 = 0x6d;
+    const K_Q: u32 = 0x71;
+    const K_V: u32 = 0x76;
+    const K_X: u32 = 0x78;
+    const K_Z: u32 = 0x7a;
+    const K_DELETE: u32 = 0xffff;
+
+    fn test_app() -> App {
+        let mut app = App::new(None);
+        app.doc = Document::new(100, 80, Some(WHITE));
+        app.canvas_rect = Rect::new(100.0, 0.0, 300.0, 240.0);
+        app.zoom = 1.0;
+        app.pan = (0.0, 0.0);
+        app
+    }
+
+    fn frame(app: &mut App, st: &mut UiState) {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 300).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let rect = app.canvas_rect;
+        let mut ui = Ui::new(&ctx, st);
+        ui.begin_frame();
+        app.draw_canvas(&mut ui, rect);
+        ui.end_frame();
+    }
+
+    fn press(app: &mut App, st: &mut UiState, x: f64, y: f64) {
+        st.on_press(x, y);
+        app.left_down = true;
+        frame(app, st);
+    }
+    fn motion(app: &mut App, st: &mut UiState, x: f64, y: f64) {
+        st.on_move(x, y);
+        frame(app, st);
+    }
+    fn release(app: &mut App, st: &mut UiState, x: f64, y: f64) {
+        st.on_release(x, y);
+        app.left_down = false;
+        frame(app, st);
+    }
+
+    #[test]
+    fn tool_letter_keys_switch_tools() {
+        let mut app = test_app();
+        for (sym, want) in [
+            (K_M, Tool::Select),
+            (K_B, Tool::Brush),
+            (K_V, Tool::Select),
+            (K_E, Tool::Eraser),
+            (K_G, Tool::Fill),
+            (K_I, Tool::Picker),
+            (K_B, Tool::Brush),
+        ] {
+            app.on_key(sym, false, false, false, "");
+            assert_eq!(app.tool, want, "keysym {sym:x}");
+        }
+    }
+
+    #[test]
+    fn x_swaps_colours() {
+        let mut app = test_app();
+        assert_eq!(app.primary, [0, 0, 0, 255]);
+        app.on_key(K_X, false, false, false, "");
+        assert_eq!(app.primary, WHITE);
+        assert_eq!(app.secondary, [0, 0, 0, 255]);
+    }
+
+    #[test]
+    fn brush_drag_paints_and_ctrl_z_undoes() {
+        let mut app = test_app();
+        let mut st = UiState::new();
+        // Image coords (10,20) -> (30,20) on screen (canvas x=100).
+        press(&mut app, &mut st, 110.0, 20.0);
+        motion(&mut app, &mut st, 130.0, 20.0);
+        release(&mut app, &mut st, 130.0, 20.0);
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some([0, 0, 0, 255]),
+            "stroke painted the primary colour"
+        );
+        app.on_key(K_Z, true, false, false, "");
+        assert_eq!(
+            app.doc.active_layer().raster.get(20, 20),
+            Some(WHITE),
+            "Ctrl+Z undid the whole stroke"
+        );
+    }
+
+    #[test]
+    fn select_drag_then_crop_to_selection_via_keyboard() {
+        let mut app = test_app();
+        app.set_tool(Tool::Select);
+        let mut st = UiState::new();
+        press(&mut app, &mut st, 110.0, 10.0);
+        motion(&mut app, &mut st, 130.0, 40.0);
+        release(&mut app, &mut st, 130.0, 40.0);
+        assert_eq!(
+            app.selection,
+            Some(IRect::new(10, 10, 21, 31)),
+            "drag produced the selection rect"
+        );
+        // Ctrl+Shift+X (lowercase sym + shift flag, and uppercase
+        // sym variant must both work).
+        app.on_key(K_X, true, true, false, "");
+        assert_eq!((app.doc.w, app.doc.h), (21, 31));
+        assert_eq!(app.selection, None);
+        app.on_key(K_Z, true, false, false, "");
+        assert_eq!(
+            (app.doc.w, app.doc.h),
+            (100, 80),
+            "undo restored the canvas"
+        );
+    }
+
+    #[test]
+    fn ctrl_a_selects_all_and_delete_clears_pixels() {
+        let mut app = test_app();
+        app.on_key(K_A, true, false, false, "");
+        assert_eq!(app.selection, Some(IRect::new(0, 0, 100, 80)));
+        app.on_key(K_DELETE, false, false, false, "");
+        assert_eq!(
+            app.doc.active_layer().raster.get(0, 0),
+            Some(TRANSPARENT),
+            "Delete cleared the selection to transparency"
+        );
+        app.on_key(K_Z, true, false, false, "");
+        assert_eq!(app.doc.active_layer().raster.get(0, 0), Some(WHITE));
+    }
+
+    #[test]
+    fn ctrl_q_quits_clean_but_confirms_when_dirty() {
+        let mut app = test_app();
+        assert!(!app.doc.dirty);
+        app.on_key(K_Q, true, false, false, "");
+        assert!(!app.running, "clean document quits immediately");
+
+        let mut app = test_app();
+        app.doc.push_history("Dot");
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(0, 0, [255, 0, 0, 255]);
+        app.on_key(K_Q, true, false, false, "");
+        assert!(app.running, "dirty document must not quit silently");
+        assert!(
+            matches!(app.dialog, Some(Dialog::Confirm { .. })),
+            "dirty quit asks first"
+        );
+    }
+}

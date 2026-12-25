@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = ["crates/waygui", "crates/waypaint-core", "crates/waypaint"]
+
+[workspace.package]
+edition = "2021"
+license = "MIT"
+version = "0.1.0"
+
+[workspace.dependencies]
+waygui = { path = "crates/waygui" }
+waypaint-core = { path = "crates/waypaint-core" }
+
+[profile.release]
+opt-level = "s"
+strip = true
+lto = true
+codegen-units = 1
+panic = "abort"
