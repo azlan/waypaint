@@ -587,9 +587,24 @@ impl App {
         }
     }
 
-    /// 100% zoom with the image centred in the canvas viewport.
+    /// Logical zoom at which 1 image pixel maps to exactly 1
+    /// device pixel (1/output scale). This is what "100%" means
+    /// here: at 200% display scaling a 4K image at logical 100%
+    /// would span 8K device pixels.
+    fn device_zoom(&self) -> f64 {
+        1.0 / self.scale.max(1) as f64
+    }
+
+    /// Displayed zoom percentage (device pixels, see `device_zoom`).
+    fn zoom_percent(&self) -> i32 {
+        (self.zoom * self.scale.max(1) as f64 * 100.0).round() as i32
+    }
+
+    /// Device-pixel 100% zoom, image centred in the viewport
+    /// (used after cropping).
     fn zoom_100_centered(&mut self) {
-        self.center_view(1.0);
+        let z = self.device_zoom();
+        self.center_view(z);
     }
 
     fn img_origin(&self) -> (f64, f64) {
@@ -1011,7 +1026,7 @@ impl App {
         if ui.tool_button(
             "tb-zpct",
             Rect::new(zx + 38.0, by, zw, bh),
-            &format!("{}%", (self.zoom * 100.0).round() as i32),
+            &format!("{}%", self.zoom_percent()),
             true,
         ) {
             actions.push(Action::Zoom100);
@@ -1592,7 +1607,7 @@ impl App {
             "{pos}  {}×{}  {}%",
             self.doc.w,
             self.doc.h,
-            (self.zoom * 100.0).round() as i32
+            self.zoom_percent()
         );
         let rw = ui.measure(&right, FontKind::Sans, 12.0);
         ui.text(
@@ -2980,7 +2995,7 @@ impl App {
             Action::ZoomIn => self.zoom_center(1.5),
             Action::ZoomOut => self.zoom_center(1.0 / 1.5),
             Action::Zoom100 => {
-                let f = 1.0 / self.zoom;
+                let f = self.device_zoom() / self.zoom;
                 self.zoom_center(f);
             }
             Action::ZoomFit => self.fit_to_window(),
@@ -3275,7 +3290,7 @@ impl App {
                 }
                 KEY_equal | KEY_KP_Add => self.zoom_center(1.25),
                 KEY_minus | KEY_KP_Subtract => self.zoom_center(1.0 / 1.25),
-                KEY_0 => self.zoom_center(1.0 / self.zoom),
+                KEY_0 => self.zoom_center(self.device_zoom() / self.zoom),
                 KEY_f | KEY_F if shift => self.fit_to_window(),
                 _ => {}
             }
@@ -3498,6 +3513,7 @@ mod tests {
     const K_V: u32 = 0x76;
     const K_X: u32 = 0x78;
     const K_Z: u32 = 0x7a;
+    const K_0: u32 = 0x30;
     const K_DELETE: u32 = 0xffff;
 
     fn test_app() -> App {
@@ -3594,14 +3610,18 @@ mod tests {
             Some(IRect::new(10, 10, 21, 31)),
             "drag produced the selection rect"
         );
-        // Ctrl+Shift+X (lowercase sym + shift flag, and uppercase
-        // sym variant must both work).
+        // Ctrl+Shift+X. At 200% display scale the post-crop zoom
+        // is device-pixel 100% (logical 0.5), centred.
+        app.scale = 2;
         app.on_key(K_X, true, true, false, "");
         assert_eq!((app.doc.w, app.doc.h), (21, 31));
         assert_eq!(app.selection, None);
-        // After cropping: 100% zoom, centred in the 300x240 canvas.
-        assert_eq!(app.zoom, 1.0);
-        assert_eq!(app.pan, ((300.0 - 21.0) / 2.0, (240.0 - 31.0) / 2.0));
+        assert_eq!(app.zoom, 0.5);
+        assert_eq!(app.zoom_percent(), 100);
+        assert_eq!(
+            app.pan,
+            ((300.0 - 21.0 * 0.5) / 2.0, (240.0 - 31.0 * 0.5) / 2.0)
+        );
         app.on_key(K_Z, true, false, false, "");
         assert_eq!(
             (app.doc.w, app.doc.h),
@@ -3654,6 +3674,22 @@ mod tests {
         assert_eq!(app.zoom, 0.5);
         // 100x80 image at zoom 0.5 in the 300x240 test canvas.
         assert_eq!(app.pan, ((300.0 - 50.0) / 2.0, (240.0 - 40.0) / 2.0));
+    }
+
+    #[test]
+    fn zoom100_is_device_pixel_perfect() {
+        // At 200% output scale, "100%" must be logical zoom 0.5
+        // (1 image px = 1 device px), not logical 1.0 (which
+        // would span 2 device px per image px: 4K -> 8K wide).
+        let mut app = test_app();
+        app.scale = 2;
+        app.zoom = 0.33;
+        app.do_action(Action::Zoom100);
+        assert_eq!(app.zoom, 0.5);
+        assert_eq!(app.zoom_percent(), 100);
+        app.zoom = 0.25;
+        app.on_key(K_0, true, false, false, "");
+        assert_eq!(app.zoom, 0.5);
     }
 
     #[test]
