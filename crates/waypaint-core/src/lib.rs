@@ -1334,6 +1334,203 @@ mod tests {
         assert!(doc.can_undo());
     }
 
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+        fn range(&mut self, n: u32) -> u32 {
+            (self.next() % n as u64) as u32
+        }
+        fn byte(&mut self) -> u8 {
+            (self.next() % 256) as u8
+        }
+    }
+
+    fn assert_doc_invariants(doc: &Document) {
+        assert!(doc.w >= 1 && doc.h >= 1, "canvas dims {}x{}", doc.w, doc.h);
+        assert!(!doc.layers.is_empty());
+        assert!(doc.active < doc.layers.len());
+        for l in &doc.layers {
+            assert!(l.raster.w >= 1 && l.raster.h >= 1, "layer raster dims");
+            assert_eq!(
+                l.raster.px.len(),
+                (l.raster.w * l.raster.h * 4) as usize,
+                "raster buffer size"
+            );
+            assert!((0.0..=1.0).contains(&l.opacity));
+        }
+        let (labels, cur) = doc.history_entries();
+        assert!(cur < labels.len());
+        assert!(
+            doc.history_bytes() <= HISTORY_CAP_BYTES + 1024 * 1024,
+            "history retained {} bytes",
+            doc.history_bytes()
+        );
+        let flat = doc.composite();
+        assert_eq!((flat.w, flat.h), (doc.w, doc.h));
+    }
+
+    fn random_op(doc: &mut Document, rng: &mut Lcg) {
+        match rng.range(12) {
+            0 => {
+                let (lw, lh) = {
+                    let l = doc.active_layer();
+                    (l.raster.w, l.raster.h)
+                };
+                let (x, y) = (rng.range(lw) as i32, rng.range(lh) as i32);
+                let col = [rng.byte(), rng.byte(), rng.byte(), 255];
+                doc.push_history("stamp");
+                stamp(
+                    &mut doc.active_layer_mut().raster,
+                    x,
+                    y,
+                    1 + rng.range(4),
+                    col,
+                );
+            }
+            1 => {
+                let (lw, lh) = {
+                    let l = doc.active_layer();
+                    (l.raster.w, l.raster.h)
+                };
+                let (x0, y0) = (rng.range(lw) as i32, rng.range(lh) as i32);
+                let (x1, y1) = (rng.range(lw) as i32, rng.range(lh) as i32);
+                let col = [rng.byte(), rng.byte(), rng.byte(), 255];
+                doc.push_history("line");
+                draw_line(
+                    &mut doc.active_layer_mut().raster,
+                    x0,
+                    y0,
+                    x1,
+                    y1,
+                    1 + rng.range(3),
+                    col,
+                );
+            }
+            2 => {
+                let (lw, lh) = {
+                    let l = doc.active_layer();
+                    (l.raster.w, l.raster.h)
+                };
+                let (x, y) = (rng.range(lw) as i32, rng.range(lh) as i32);
+                let tol = [0u8, 16, 64][rng.range(3) as usize];
+                doc.push_history("fill");
+                flood_fill(
+                    &mut doc.active_layer_mut().raster,
+                    x,
+                    y,
+                    [rng.byte(), rng.byte(), rng.byte(), 255],
+                    tol,
+                );
+            }
+            3 => {
+                if doc.w >= 2 && doc.h >= 2 {
+                    let x = rng.range(doc.w);
+                    let y = rng.range(doc.h);
+                    let r = IRect::new(
+                        x as i32,
+                        y as i32,
+                        1 + rng.range(doc.w - x),
+                        1 + rng.range(doc.h - y),
+                    );
+                    doc.push_history("crop");
+                    doc.crop(r);
+                }
+            }
+            4 => {
+                doc.push_history("resize");
+                doc.resize_canvas(8 + rng.range(33), 8 + rng.range(25));
+            }
+            5 => {
+                doc.push_history("flip");
+                if rng.range(2) == 0 {
+                    doc.flip_horizontal();
+                } else {
+                    doc.flip_vertical();
+                }
+            }
+            6 => {
+                doc.push_history("rotate");
+                doc.rotate90_cw();
+            }
+            7 => {
+                doc.push_history("layer op");
+                match rng.range(4) {
+                    0 => {
+                        if doc.layers.len() < 5 {
+                            doc.add_layer("L");
+                        }
+                    }
+                    1 => {
+                        if doc.layers.len() < 6 {
+                            doc.duplicate_layer();
+                        }
+                    }
+                    2 => doc.delete_layer(),
+                    _ => doc.merge_down(),
+                }
+            }
+            8 => {
+                let (sw, sh) = (1 + rng.range(12), 1 + rng.range(12));
+                let mut src = Raster::transparent(sw, sh);
+                for yy in 0..sh as i32 {
+                    for xx in 0..sw as i32 {
+                        let a = [0u8, 128, 255][rng.range(3) as usize];
+                        src.set(xx, yy, [rng.byte(), rng.byte(), rng.byte(), a]);
+                    }
+                }
+                let (trimmed, _, _) = trim_transparent(src);
+                let placed = doc.placed_paste_rect(trimmed.w, trimmed.h);
+                doc.push_history("paste");
+                doc.paste_at(trimmed, placed.x, placed.y, "Pasted");
+            }
+            9 => {
+                doc.undo();
+            }
+            10 => {
+                doc.redo();
+            }
+            _ => {
+                let (labels, _) = doc.history_entries();
+                if !labels.is_empty() {
+                    doc.goto_history(rng.range(labels.len() as u32) as usize);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fuzz_random_document_ops_keep_invariants() {
+        // Deterministic seeded fuzz (no external crates): random
+        // document ops incl. undo/redo/goto must keep structural
+        // invariants, and undoing a short run restores the start.
+        let mut rng = Lcg(0x853c49e6748fea9b);
+        let mut doc = Document::new(24, 16, Some(WHITE));
+        let initial = doc.composite();
+        for _ in 0..40 {
+            random_op(&mut doc, &mut rng);
+            assert_doc_invariants(&doc);
+        }
+        while doc.can_undo() {
+            doc.undo();
+        }
+        assert_eq!((doc.w, doc.h), (24, 16), "undo-all restores canvas size");
+        assert_eq!(
+            doc.composite(),
+            initial,
+            "undo-all restores the initial image"
+        );
+        for _ in 0..1500 {
+            random_op(&mut doc, &mut rng);
+            assert_doc_invariants(&doc);
+        }
+    }
+
     #[test]
     fn png_bytes_roundtrip() {
         let mut r = Raster::transparent(4, 3);

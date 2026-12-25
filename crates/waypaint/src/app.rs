@@ -4558,6 +4558,132 @@ mod tests {
         );
     }
 
+    /// Deterministic GUI fuzz: seeded random pointer drags, tool
+    /// keys, toolbar buttons and zooms through real draw_frame
+    /// calls must never panic and must keep document invariants.
+    /// (File-dialog buttons are deliberately not in the click
+    /// pool -- rfd would block on a portal.)
+    #[test]
+    fn fuzz_gui_events_no_panic() {
+        struct Lcg(u64);
+        impl Lcg {
+            fn next(&mut self) -> u64 {
+                self.0 = self
+                    .0
+                    .wrapping_mul(2862933555777941757)
+                    .wrapping_add(3037000493);
+                self.0 >> 33
+            }
+            fn range(&mut self, n: u32) -> u32 {
+                (self.next() % n as u64) as u32
+            }
+        }
+        // (sym, ctrl, shift) -- canvas-safe keys only.
+        const KEYS: [(u32, bool, bool); 24] = [
+            (K_M, false, false),
+            (K_B, false, false),
+            (0x70, false, false), // p pencil
+            (0x74, false, false), // t move layer
+            (K_E, false, false),
+            (K_G, false, false),
+            (K_I, false, false),
+            (0x6c, false, false), // l line
+            (0x72, false, false), // r rectangle
+            (0x75, false, false), // u ellipse
+            (0x7a, false, false), // z zoom tool
+            (K_Z, true, false),   // undo
+            (0x79, true, false),  // redo (y)
+            (K_Z, true, true),    // redo (shift+z)
+            (K_A, true, false),   // select all
+            (0x63, true, false),  // copy (c)
+            (0x76, true, false),  // paste (v)
+            (K_X, true, true),    // crop to selection
+            (K_0, true, false),   // zoom 100%
+            (0x3d, true, false),  // zoom in (equal)
+            (0x2d, true, false),  // zoom out (minus)
+            (K_DELETE, false, false),
+            (0xff1b, false, false), // Escape
+            (0x78, false, false),   // x swap colours
+        ];
+        let mut app = test_app();
+        app.doc = Document::new(48, 32, Some(WHITE));
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let mut draw = |app: &mut App| {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, 800.0, 600.0);
+        };
+        let mut rng = Lcg(0x2545f4914f6cdd1d);
+        for _iter in 0..160 {
+            match rng.range(100) {
+                0..=54 => {
+                    // Pointer drag: canvas area (70%) or tools panel (30%).
+                    let (mut x, mut y) = if rng.range(10) < 7 {
+                        (110.0 + rng.range(430) as f64, 100.0 + rng.range(465) as f64)
+                    } else {
+                        (8.0 + rng.range(88) as f64, 125.0 + rng.range(265) as f64)
+                    };
+                    app.ui.on_press(x, y);
+                    app.left_down = true;
+                    draw(&mut app);
+                    for _ in 0..(1 + rng.range(3)) {
+                        x = (x + rng.range(121) as f64 - 60.0).clamp(0.0, 799.0);
+                        y = (y + rng.range(121) as f64 - 60.0).clamp(0.0, 599.0);
+                        app.ui.on_move(x, y);
+                        draw(&mut app);
+                    }
+                    app.ui.on_release(x, y);
+                    app.left_down = false;
+                    draw(&mut app);
+                }
+                55..=74 => {
+                    let (sym, ctrl, shift) = KEYS[rng.range(KEYS.len() as u32) as usize];
+                    app.on_key(sym, ctrl, shift, false, "");
+                    draw(&mut app);
+                }
+                75..=84 => {
+                    let x = 110.0 + rng.range(430) as f64;
+                    let y = 100.0 + rng.range(465) as f64;
+                    app.zoom_at_pointer(x, y, if rng.range(2) == 0 { 0.9 } else { 1.111111 });
+                    draw(&mut app);
+                }
+                _ => {
+                    // Toolbar buttons: Undo, Redo, Crop, Copy, Paste.
+                    let (bx, by) = [
+                        (292.0, 75.0),
+                        (356.0, 75.0),
+                        (416.0, 75.0),
+                        (474.0, 75.0),
+                        (530.0, 75.0),
+                    ][rng.range(5) as usize];
+                    app.ui.on_press(bx, by);
+                    app.left_down = true;
+                    draw(&mut app);
+                    app.ui.on_release(bx, by);
+                    app.left_down = false;
+                    draw(&mut app);
+                }
+            }
+            // Invariants after every iteration.
+            assert!(app.doc.w >= 1 && app.doc.h >= 1);
+            assert!(!app.doc.layers.is_empty());
+            assert!(app.doc.active < app.doc.layers.len());
+            assert!(app.zoom.is_finite() && app.zoom > 0.0 && app.zoom < 1000.0);
+            assert!(app.pan.0.is_finite() && app.pan.1.is_finite());
+            if let Some(sel) = app.selection {
+                assert!(
+                    !sel.clamp(app.doc.w, app.doc.h).is_empty() || sel.w == 0 || sel.h == 0,
+                    "selection {sel:?} outside {}x{} doc",
+                    app.doc.w,
+                    app.doc.h
+                );
+            }
+            for l in &app.doc.layers {
+                assert!(l.raster.w >= 1 && l.raster.h >= 1);
+                assert_eq!(l.raster.px.len(), (l.raster.w * l.raster.h * 4) as usize);
+            }
+        }
+    }
+
     #[test]
     fn ctrl_a_selects_all_and_delete_clears_pixels() {
         let mut app = test_app();
