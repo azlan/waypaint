@@ -1069,6 +1069,14 @@ impl App {
             .selection
             .is_some_and(|s| !s.clamp(self.doc.w, self.doc.h).is_empty());
         tbtn!("tb-crop", "Crop", has_sel, 56.0, Action::CropToSelection);
+        tbtn!("tb-copy", "Copy", true, 52.0, Action::Copy);
+        tbtn!(
+            "tb-paste",
+            "Paste",
+            self.clipboard_has_image(),
+            52.0,
+            Action::Paste
+        );
         x += 10.0;
         // Brush size (editable combo).
         let tw = ui.measure("Brush:", FontKind::Sans, 12.0);
@@ -3282,6 +3290,11 @@ impl App {
         };
         match waypaint_core::encode_png(&raster) {
             Ok(bytes) => {
+                // Cache for the own-clipboard paste shortcut (see
+                // clipboard_image in main.rs), even before/without
+                // publishing to the compositor.
+                self.clipboard_png = bytes.clone();
+                self.own_clipboard = true;
                 if let Some(qh) = self.qh_stored.clone() {
                     self.set_clipboard_image(&qh, bytes);
                     self.status_msg = format!("Copied {}×{} image", raster.w, raster.h);
@@ -3293,10 +3306,16 @@ impl App {
     }
 
     fn paste_image(&mut self) {
-        let Some(conn) = self.conn_stored.clone() else {
-            return;
+        // Own-clipboard cache needs no connection; external
+        // offers receive through the stored connection.
+        let bytes = match self.own_clipboard_image() {
+            Some(b) => Some(b),
+            None => match self.conn_stored.clone() {
+                Some(conn) => self.clipboard_image(&conn),
+                None => None,
+            },
         };
-        let Some(bytes) = self.clipboard_image(&conn) else {
+        let Some(bytes) = bytes else {
             self.status_msg = "Clipboard has no image".into();
             self.mark_dirty();
             return;
@@ -3470,20 +3489,22 @@ impl App {
                 self.brush_size = (self.brush_size + 1).min(128);
                 self.brush_str = self.brush_size.to_string();
             }
-            KEY_x => {
+            KEY_x | KEY_X => {
                 std::mem::swap(&mut self.primary, &mut self.secondary);
                 self.sync_color_fields();
             }
-            KEY_m | KEY_v => self.set_tool(Tool::Select),
-            KEY_b => self.set_tool(Tool::Brush),
-            KEY_p => self.set_tool(Tool::Pencil),
-            KEY_e => self.set_tool(Tool::Eraser),
-            KEY_g => self.set_tool(Tool::Fill),
-            KEY_i => self.set_tool(Tool::Picker),
-            KEY_l => self.set_tool(Tool::Line),
-            KEY_r => self.set_tool(Tool::Rectangle),
-            KEY_u => self.set_tool(Tool::Ellipse),
-            KEY_z => self.set_tool(Tool::Zoom),
+            // Uppercase variants: Shift/Caps tool letters report
+            // the uppercase keysym and should still switch tools.
+            KEY_m | KEY_M | KEY_v | KEY_V => self.set_tool(Tool::Select),
+            KEY_b | KEY_B => self.set_tool(Tool::Brush),
+            KEY_p | KEY_P => self.set_tool(Tool::Pencil),
+            KEY_e | KEY_E => self.set_tool(Tool::Eraser),
+            KEY_g | KEY_G => self.set_tool(Tool::Fill),
+            KEY_i | KEY_I => self.set_tool(Tool::Picker),
+            KEY_l | KEY_L => self.set_tool(Tool::Line),
+            KEY_r | KEY_R => self.set_tool(Tool::Rectangle),
+            KEY_u | KEY_U => self.set_tool(Tool::Ellipse),
+            KEY_z | KEY_Z => self.set_tool(Tool::Zoom),
             _ => {}
         }
         self.mark_dirty();
@@ -3717,6 +3738,9 @@ mod tests {
             (K_G, Tool::Fill),
             (K_I, Tool::Picker),
             (K_B, Tool::Brush),
+            (0x4d, Tool::Select), // 'M' (Shift/Caps)
+            (0x42, Tool::Brush),  // 'B'
+            (0x45, Tool::Eraser), // 'E'
         ] {
             app.on_key(sym, false, false, false, "");
             assert_eq!(app.tool, want, "keysym {sym:x}");
@@ -3933,6 +3957,53 @@ mod tests {
             "BENCH 4k stroke: first={first_ms:.1}ms motion_avg={:.1}ms motion_worst={worst:.1}ms",
             total / 8.0
         );
+    }
+
+    #[test]
+    fn copy_image_encodes_selection_and_caches_png() {
+        let mut app = test_app();
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(15, 15, [255, 0, 0, 255]);
+        app.selection = Some(IRect::new(10, 10, 21, 31));
+        app.copy_image();
+        assert!(app.own_clipboard, "copy marks the clipboard ours");
+        assert!(!app.clipboard_png.is_empty(), "PNG bytes cached for paste");
+        let raster = waypaint_core::decode_bytes(&app.clipboard_png).unwrap();
+        assert_eq!((raster.w, raster.h), (21, 31), "copies the selection size");
+        assert_eq!(raster.get(5, 5), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn toolbar_copy_paste_buttons_roundtrip_selection() {
+        // 800x600 frame: Copy centre (474,75), Paste centre (530,75)
+        // (toolbar buttons are release-activated).
+        let mut app = test_app();
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(15, 15, [255, 0, 0, 255]);
+        app.selection = Some(IRect::new(10, 10, 21, 31));
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut click = |app: &mut App, x: f64, y: f64| {
+            app.ui.on_press(x, y);
+            app.left_down = true;
+            app.draw_frame(&ctx, 800.0, 600.0);
+            app.ui.on_release(x, y);
+            app.left_down = false;
+            app.draw_frame(&ctx, 800.0, 600.0);
+        };
+        click(&mut app, 474.0, 75.0);
+        assert!(
+            app.own_clipboard && !app.clipboard_png.is_empty(),
+            "Copy cached PNG"
+        );
+        assert_eq!(app.doc.layers.len(), 1);
+        click(&mut app, 530.0, 75.0);
+        assert_eq!(app.doc.layers.len(), 2, "Paste added the copied layer");
+        assert_eq!(app.doc.active, 1);
     }
 
     #[test]

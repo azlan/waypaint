@@ -698,8 +698,42 @@ impl App {
         }
     }
 
+    /// Cached PNG bytes when we currently own the clipboard
+    /// (no Wayland round-trip needed; see `clipboard_image`).
+    pub fn own_clipboard_image(&self) -> Option<Vec<u8>> {
+        if self.own_clipboard
+            && !self.clipboard_png.is_empty()
+            && self.data_offer.as_ref().is_none_or(|(_, _, own)| *own)
+        {
+            Some(self.clipboard_png.clone())
+        } else {
+            None
+        }
+    }
+
+    /// True when Paste would find an image (ours cached, or an
+    /// external offer advertising image/*): toolbar enablement
+    /// and the field-focus keyboard exception.
+    pub fn clipboard_has_image(&self) -> bool {
+        self.own_clipboard_image().is_some()
+            || self
+                .data_offer
+                .as_ref()
+                .is_some_and(|(_, mimes, _)| mimes.iter().any(|m| m.starts_with("image/")))
+    }
+
     /// Clipboard image bytes (png preferred, then jpeg/bmp/webp).
     pub fn clipboard_image(&mut self, conn: &Connection) -> Option<Vec<u8>> {
+        // Our own clipboard: return the cached PNG bytes instead of
+        // receiving through the pipe. Receiving from ourselves
+        // deadlocks-ish: the compositor delivers our data_source
+        // Send event on this same connection, but we're blocked
+        // polling the pipe and never dispatch it (waypad's text
+        // path caches the same way). External offers (Spectacle,
+        // browsers) take the receive path below.
+        if let Some(bytes) = self.own_clipboard_image() {
+            return Some(bytes);
+        }
         let (offer, mimes, _) = self.data_offer.as_ref()?;
         let mime = [
             "image/png",
@@ -1357,10 +1391,18 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         // File chords stay global while a field owns
                         // the keyboard; everything else types into it.
                         use xkbcommon::xkb::keysyms::*;
+                        // Image copy/paste stay global while a
+                        // field is focused when they'd actually do
+                        // something (a canvas selection to copy, or
+                        // an image on the clipboard to paste);
+                        // otherwise the field keeps its text keys.
+                        let image_offer = state.clipboard_has_image();
                         let global = ctrl
-                            && matches!(raw, KEY_s | KEY_o | KEY_n | KEY_q)
                             && state.dialog.is_none()
-                            && state.ui.open_menu.is_none();
+                            && state.ui.open_menu.is_none()
+                            && (matches!(raw, KEY_s | KEY_o | KEY_n | KEY_q)
+                                || ((raw == KEY_c || raw == KEY_C) && state.selection.is_some())
+                                || ((raw == KEY_v || raw == KEY_V) && image_offer));
                         if global {
                             state.on_key(raw, ctrl, shift, alt, &utf8);
                         } else {
