@@ -293,6 +293,21 @@ fn composite_pixel(doc: &Document, x: i32, y: i32, skip: usize) -> Color {
     acc
 }
 
+/// Premultiply a channel by alpha/255 without division
+/// (fast round-to-nearest div255; matches the old truncating
+/// result within 1).
+#[inline]
+fn premul(c: u8, a: u32) -> u8 {
+    if a == 255 {
+        return c;
+    }
+    if a == 0 {
+        return 0;
+    }
+    let q = c as u32 * a + 128;
+    ((q + (q >> 8)) >> 8) as u8
+}
+
 fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
     let w = r.w.max(1) as i32;
     let h = r.h.max(1) as i32;
@@ -300,18 +315,24 @@ fn raster_to_surface(r: &Raster) -> cairo::ImageSurface {
     let stride = surf.stride().max(0) as usize;
     if let Ok(mut data) = surf.data() {
         let d: &mut [u8] = &mut data;
+        let row_bytes = r.w as usize * 4;
         for y in 0..r.h as usize {
-            for x in 0..r.w as usize {
-                let c = r.px[(y * r.w as usize + x) * 4..(y * r.w as usize + x) * 4 + 4]
-                    .try_into()
-                    .unwrap_or([0, 0, 0, 0]);
-                let a = c[3] as u32;
-                let i = y * stride + x * 4;
-                if i + 3 < d.len() {
-                    d[i] = (c[2] as u32 * a / 255) as u8; // B
-                    d[i + 1] = (c[1] as u32 * a / 255) as u8; // G
-                    d[i + 2] = (c[0] as u32 * a / 255) as u8; // R
-                    d[i + 3] = c[3]; // A
+            let src_row = &r.px[y * row_bytes..(y + 1) * row_bytes];
+            let dst_row = &mut d[y * stride..y * stride + row_bytes];
+            for (dst, src) in dst_row.chunks_exact_mut(4).zip(src_row.chunks_exact(4)) {
+                let a = src[3] as u32;
+                if a == 255 {
+                    dst[0] = src[2];
+                    dst[1] = src[1];
+                    dst[2] = src[0];
+                    dst[3] = 255;
+                } else if a > 0 {
+                    dst[0] = premul(src[2], a);
+                    dst[1] = premul(src[1], a);
+                    dst[2] = premul(src[0], a);
+                    dst[3] = src[3];
+                } else {
+                    dst.fill(0);
                 }
             }
         }
@@ -600,9 +621,9 @@ fn raster_to_thumb(r: &Raster) -> cairo::ImageSurface {
                     let a = c[3] as u32;
                     let di = ty * stride + tx * 4;
                     if di + 3 < d.len() {
-                        d[di] = (c[2] as u32 * a / 255) as u8;
-                        d[di + 1] = (c[1] as u32 * a / 255) as u8;
-                        d[di + 2] = (c[0] as u32 * a / 255) as u8;
+                        d[di] = premul(c[2], a);
+                        d[di + 1] = premul(c[1], a);
+                        d[di + 2] = premul(c[0], a);
                         d[di + 3] = c[3];
                     }
                 }
@@ -896,9 +917,9 @@ impl App {
                         let di = y as usize * stride + x as usize * 4;
                         if di + 3 < d.len() {
                             let a = acc[3] as u32;
-                            d[di] = (acc[2] as u32 * a / 255) as u8;
-                            d[di + 1] = (acc[1] as u32 * a / 255) as u8;
-                            d[di + 2] = (acc[0] as u32 * a / 255) as u8;
+                            d[di] = premul(acc[2], a);
+                            d[di + 1] = premul(acc[1], a);
+                            d[di + 2] = premul(acc[0], a);
                             d[di + 3] = acc[3];
                         }
                     }

@@ -721,6 +721,21 @@ impl Document {
 /// pixel bounding box). Returns (trimmed, trim_x, trim_y); an
 /// all-transparent raster trims to 1x1 transparent at (0,0).
 pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
+    if src.w == 0 || src.h == 0 {
+        return (Raster::transparent(1, 1), 0, 0);
+    }
+    // Fast path: every border pixel has alpha > 0 (the opaque
+    // screenshot common case) -> nothing to trim, no full scan.
+    {
+        let a = |x: u32, y: u32| src.px[((y * src.w + x) * 4 + 3) as usize];
+        if (0..src.w).all(|x| a(x, 0) > 0)
+            && (0..src.w).all(|x| a(x, src.h - 1) > 0)
+            && (0..src.h).all(|y| a(0, y) > 0)
+            && (0..src.h).all(|y| a(src.w - 1, y) > 0)
+        {
+            return (src, 0, 0);
+        }
+    }
     let (mut x0, mut y0) = (src.w, src.h);
     let (mut x1, mut y1) = (0u32, 0u32);
     let mut found = false;
