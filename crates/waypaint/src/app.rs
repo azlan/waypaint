@@ -3777,10 +3777,17 @@ impl App {
                     self.zoom_100_centered();
                 }
                 self.status_msg = if expand {
-                    format!(
-                        "Pasted {tw}×{th} layer, canvas expanded to {}×{}",
-                        self.doc.w, self.doc.h
-                    )
+                    if (tw, th) != (src_w, src_h) {
+                        format!(
+                            "Pasted {tw}×{th} layer (trimmed from {src_w}×{src_h}), canvas expanded to {}×{}",
+                            self.doc.w, self.doc.h
+                        )
+                    } else {
+                        format!(
+                            "Pasted {tw}×{th} layer, canvas expanded to {}×{}",
+                            self.doc.w, self.doc.h
+                        )
+                    }
                 } else if (tw, th) != (src_w, src_h) {
                     format!("Pasted {tw}×{th} layer (trimmed from {src_w}×{src_h})")
                 } else {
@@ -4690,6 +4697,56 @@ mod tests {
         assert_eq!(app.tool, Tool::MoveLayer);
     }
 
+    #[test]
+    fn paste_shadow_padded_image_expands_to_visible_content() {
+        // End-to-end: clipboard PNG with a dark semi-transparent
+        // shadow margin (Spectacle/KWin window capture), larger than
+        // the canvas. Paste trims the shadow margin, and Expand fits
+        // the canvas exactly to the visible image.
+        let mut app = test_app();
+        app.doc = Document::new(10, 10, None);
+        let mut src = Raster::transparent(30, 20);
+        for y in 0..20 {
+            for x in 0..30 {
+                src.set(x, y, [0, 0, 0, 20]);
+            }
+        }
+        for y in 3..15 {
+            for x in 4..24 {
+                src.set(x, y, [10, 20, 30, 255]);
+            }
+        }
+        app.clipboard_png = waypaint_core::encode_png(src).unwrap();
+        app.own_clipboard = true;
+        app.paste_image();
+        let Some(Dialog::ExpandPaste {
+            raster,
+            placed,
+            src_w,
+            src_h,
+        }) = app.dialog.take()
+        else {
+            panic!("expected oversized paste prompt");
+        };
+        assert_eq!((src_w, src_h), (30, 20));
+        assert_eq!((raster.w, raster.h), (20, 12), "shadow margin trimmed");
+        app.do_action(Action::PasteExpand {
+            raster,
+            placed,
+            src_w,
+            src_h,
+            expand: true,
+        });
+        assert_eq!((app.doc.w, app.doc.h), (20, 12));
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 0));
+        assert_eq!(
+            app.doc.composite().get(19, 11),
+            Some([10, 20, 30, 255]),
+            "visible image fills the expanded canvas"
+        );
+    }
+
     fn overflow_paste_app() -> App {
         let mut app = test_app();
         app.doc = Document::new(10, 10, None);
@@ -4713,9 +4770,12 @@ mod tests {
         let mut app = overflow_paste_app();
         app.scale = 2; // 200% display: device-pixel 100% = zoom 0.5
         press_only(&mut app, 262.0, 355.0);
-        assert_eq!((app.doc.w, app.doc.h), (14, 10));
+        // Canvas fits the pasted image exactly (14x6), not the old
+        // canvas union (14x10); pasted layer sits at (0, 0).
+        assert_eq!((app.doc.w, app.doc.h), (14, 6));
         assert_eq!(app.doc.layers.len(), 2);
-        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 2));
+        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 0));
+        assert_eq!((app.doc.layers[0].ox, app.doc.layers[0].oy), (2, -2));
         assert!(app.dialog.is_none());
         // View jumps to device-pixel 100%, centred in the
         // 444x480 canvas viewport of the 800x600 test window.
@@ -4723,7 +4783,7 @@ mod tests {
         assert_eq!(app.zoom_percent(), 100);
         assert_eq!(
             app.pan,
-            ((444.0 - 14.0 * 0.5) / 2.0, (480.0 - 10.0 * 0.5) / 2.0)
+            ((444.0 - 14.0 * 0.5) / 2.0, (480.0 - 6.0 * 0.5) / 2.0)
         );
     }
 

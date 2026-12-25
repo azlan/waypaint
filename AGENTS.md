@@ -44,9 +44,14 @@ release. Shapes/select preview in the frontend, commit at release.
 - **Paste (Photoshop-style)** (`trim_transparent` +
   `placed_paste_rect` + `paste_at`): trimmed to content, centred
   new layer with an offset (may overflow, pixels retained).
+  `trim_transparent` drops alpha-0 borders AND dark low-alpha
+  shadow margins (Spectacle/KWin window screenshots), while
+  keeping coloured semi-transparent content and interior alpha.
   Oversized pastes prompt Expand / Paste Anyway / Cancel
-  (`Dialog::ExpandPaste`); Expand shifts all layers via
-  `expand_to_fit`. Layers carry `ox/oy` offsets and are not
+  (`Dialog::ExpandPaste`); Expand fits the canvas *exactly* to
+  the pasted image bounds (never the union with the old canvas;
+  old layers are shifted by `expand_to_fit` and overflow pixels
+  retained on layers). Layers carry `ox/oy` offsets and are not
   necessarily canvas-sized; painting converts canvas<->local
   coords and grows bounds on demand (`ensure_active_bounds`),
   and Move Layer drags the offset (no raster resampling).

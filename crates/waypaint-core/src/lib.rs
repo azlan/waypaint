@@ -753,24 +753,25 @@ impl Document {
         self.h = r.h;
     }
 
-    /// Grow the canvas to include `rect` (canvas coords),
-    /// shifting every layer by the same amount so existing
-    /// content stays put relative to the new origin. Returns
-    /// the shift applied (add it to `rect`'s origin).
+    /// Fit the canvas exactly to `rect` (the pasted image's bounds,
+    /// in canvas coords), shifting every existing layer by the same
+    /// amount so old content stays aligned relative to the new
+    /// origin. Unlike taking the union with the old canvas, this
+    /// never leaves the canvas larger than the pasted image when the
+    /// old canvas was wider/taller on one axis. Returns the shift
+    /// applied (add it to `rect`'s origin). Old layer pixels that
+    /// fall outside the new bounds are retained on the layers (they
+    /// reappear if the canvas is resized again).
     pub fn expand_to_fit(&mut self, rect: IRect) -> (i32, i32) {
-        let nx0 = rect.x.min(0);
-        let ny0 = rect.y.min(0);
-        let nx1 = rect.right().max(self.w as i32);
-        let ny1 = rect.bottom().max(self.h as i32);
-        let (shx, shy) = (-nx0, -ny0);
+        let (shx, shy) = (-rect.x, -rect.y);
         if shx != 0 || shy != 0 {
             for layer in &mut self.layers {
                 layer.ox += shx;
                 layer.oy += shy;
             }
         }
-        self.w = (nx1 - nx0) as u32;
-        self.h = (ny1 - ny0) as u32;
+        self.w = rect.w.max(1);
+        self.h = rect.h.max(1);
         (shx, shy)
     }
 
@@ -985,45 +986,82 @@ impl Document {
     }
 }
 
-/// Trim fully-transparent borders (Photoshop copies only the
-/// pixel bounding box). Returns (trimmed, trim_x, trim_y); an
-/// all-transparent raster trims to 1x1 transparent at (0,0).
+/// Whether a pixel counts as visible content for paste trimming.
+/// Fully transparent pixels and the dark, low-alpha fringe of a
+/// window drop shadow are treated as empty margin; genuinely opaque
+/// pixels and coloured semi-transparent pixels are content (preserves
+/// pasted alpha art and interior transparency).
+#[inline]
+fn trim_content_px(p: &[u8]) -> bool {
+    let a = p[3];
+    if a == 0 {
+        return false;
+    }
+    a >= 128 || p[0].max(p[1]).max(p[2]) >= 8
+}
+
+/// Trim transparent/shadow padding from an image's borders. Returns
+/// (trimmed, trim_x, trim_y); an all-empty raster trims to 1x1
+/// transparent at (0,0). Window screenshots (e.g. Spectacle/KWin)
+/// carry a dark semi-transparent shadow margin around the actual
+/// window; this is trimmed so paste + Expand fits the visible image
+/// rather than the shadow box. Interior transparent pixels are kept.
 pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
     if src.w == 0 || src.h == 0 {
         return (Raster::transparent(1, 1), 0, 0);
     }
-    // Fast path: every border pixel has alpha > 0 (the opaque
-    // screenshot common case) -> nothing to trim, no full scan.
+    // Fast path: every border pixel is visible content (opaque
+    // screenshots) -> nothing to trim, no full scan.
     {
-        let a = |x: u32, y: u32| src.px[((y * src.w + x) * 4 + 3) as usize];
-        if (0..src.w).all(|x| a(x, 0) > 0)
-            && (0..src.w).all(|x| a(x, src.h - 1) > 0)
-            && (0..src.h).all(|y| a(0, y) > 0)
-            && (0..src.h).all(|y| a(src.w - 1, y) > 0)
+        let content = |x: u32, y: u32| {
+            let i = ((y * src.w + x) * 4) as usize;
+            trim_content_px(&src.px[i..i + 4])
+        };
+        if (0..src.w).all(|x| content(x, 0))
+            && (0..src.w).all(|x| content(x, src.h - 1))
+            && (0..src.h).all(|y| content(0, y))
+            && (0..src.h).all(|y| content(src.w - 1, y))
         {
             return (src, 0, 0);
         }
     }
-    let (mut x0, mut y0) = (src.w, src.h);
-    let (mut x1, mut y1) = (0u32, 0u32);
-    let mut found = false;
+    let (mut cx0, mut cy0, mut cx1, mut cy1) = (src.w, src.h, 0u32, 0u32);
+    let (mut ax0, mut ay0, mut ax1, mut ay1) = (src.w, src.h, 0u32, 0u32);
+    let mut found_content = false;
+    let mut found_any = false;
     for y in 0..src.h {
+        let row = y as usize * src.w as usize * 4;
         for x in 0..src.w {
-            if src.px[((y * src.w + x) * 4 + 3) as usize] > 0 {
-                found = true;
-                x0 = x0.min(x);
-                y0 = y0.min(y);
-                x1 = x1.max(x);
-                y1 = y1.max(y);
+            let i = row + x as usize * 4;
+            let p = &src.px[i..i + 4];
+            if p[3] > 0 {
+                found_any = true;
+                ax0 = ax0.min(x);
+                ay0 = ay0.min(y);
+                ax1 = ax1.max(x);
+                ay1 = ay1.max(y);
+            }
+            if trim_content_px(p) {
+                found_content = true;
+                cx0 = cx0.min(x);
+                cy0 = cy0.min(y);
+                cx1 = cx1.max(x);
+                cy1 = cy1.max(y);
             }
         }
     }
-    if !found || src.w == 0 || src.h == 0 {
+    if !found_any {
         return (Raster::transparent(1, 1), 0, 0);
     }
+    // If the image is only shadow-like/low-alpha content, fall back
+    // to the any-alpha bounds rather than cropping everything away.
+    let (x0, y0, x1, y1) = if found_content {
+        (cx0, cy0, cx1, cy1)
+    } else {
+        (ax0, ay0, ax1, ay1)
+    };
     if x0 == 0 && y0 == 0 && x1 == src.w - 1 && y1 == src.h - 1 {
-        // Nothing to trim (the opaque-screenshot common case):
-        // hand the raster back without copying it.
+        // Nothing to trim: hand the raster back without copying it.
         return (src, 0, 0);
     }
     let rect = IRect::new(x0 as i32, y0 as i32, x1 - x0 + 1, y1 - y0 + 1);
@@ -1531,17 +1569,21 @@ mod tests {
     }
 
     #[test]
-    fn expand_canvas_to_include_shifts_layers() {
+    fn expand_canvas_fits_pasted_rect_exactly_and_shifts_layers() {
+        // Old canvas 10x10, pasted image 14x6 centred at (-2, 2):
+        // the expanded canvas must be exactly the image size (14x6),
+        // not the 14x10 union with the old canvas.
         let mut doc = doc_with(10, 10);
-        doc.active_layer_mut().raster.set(0, 0, [255, 0, 0, 255]);
+        doc.active_layer_mut().raster.set(4, 4, [255, 0, 0, 255]);
         let placed = IRect::new(-2, 2, 14, 6);
         let (shx, shy) = doc.expand_to_fit(placed);
-        assert_eq!((shx, shy), (2, 0));
-        assert_eq!((doc.w, doc.h), (14, 10));
-        assert_eq!((doc.layers[0].ox, doc.layers[0].oy), (2, 0));
-        assert_eq!(doc.composite().get(2, 0), Some([255, 0, 0, 255]));
-        assert!(placed.x + shx >= 0 && placed.right() + shx <= doc.w as i32);
-        assert!(placed.y + shy >= 0 && placed.bottom() + shy <= doc.h as i32);
+        assert_eq!((shx, shy), (2, -2));
+        assert_eq!((doc.w, doc.h), (14, 6));
+        assert_eq!((doc.layers[0].ox, doc.layers[0].oy), (2, -2));
+        // Old content stays aligned relative to the pasted image origin.
+        assert_eq!(doc.composite().get(6, 2), Some([255, 0, 0, 255]));
+        assert!(placed.x + shx == 0 && placed.y + shy == 0);
+        assert_eq!((placed.w, placed.h), (doc.w, doc.h));
     }
 
     #[test]
@@ -2106,6 +2148,44 @@ mod tests {
         assert_eq!(r.get(0, 45), Some(BLACK));
         assert_eq!(r.get(61, 0), Some(WHITE));
         assert_eq!(r.get(5, 46), Some(WHITE));
+    }
+
+    #[test]
+    fn trim_transparent_drops_window_shadow_margin_but_keeps_alpha_content() {
+        // Dark low-alpha shadow border around an opaque window, plus
+        // a bright semi-transparent pixel outside the opaque box:
+        // shadow is trimmed, coloured semi-transparency preserved.
+        let mut r = Raster::transparent(30, 24);
+        for y in 0..24 {
+            for x in 0..30 {
+                r.set(x, y, [0, 0, 0, 20]); // shadow-like dark fringe
+            }
+        }
+        for y in 6..18 {
+            for x in 5..25 {
+                r.set(x, y, [10, 20, 30, 255]); // opaque window
+            }
+        }
+        // Semi-transparent coloured pixel at the edge: content.
+        r.set(25, 10, [255, 0, 0, 60]);
+        let (trimmed, tx, ty) = trim_transparent(r);
+        assert_eq!((tx, ty), (5, 6));
+        assert_eq!((trimmed.w, trimmed.h), (21, 12));
+        assert_eq!(trimmed.get(0, 0), Some([10, 20, 30, 255]));
+        assert_eq!(trimmed.get(20, 4), Some([255, 0, 0, 60]));
+        // Interior transparency preserved.
+        let mut s = Raster::transparent(10, 10);
+        for y in 0..10 {
+            for x in 0..10 {
+                s.set(x, y, [0, 0, 0, 20]);
+            }
+        }
+        s.set(3, 3, [255, 255, 255, 255]);
+        s.set(6, 6, [255, 255, 255, 255]);
+        let (t2, tx2, ty2) = trim_transparent(s);
+        assert_eq!((tx2, ty2), (3, 3));
+        assert_eq!((t2.w, t2.h), (4, 4));
+        assert_eq!(t2.get(1, 1), Some([0, 0, 0, 20]));
     }
 
     #[test]
