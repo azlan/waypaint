@@ -2694,81 +2694,123 @@ impl App {
 
     fn draw_shape_preview(&self, ui: &Ui, start: (i32, i32), cur: (i32, i32)) {
         let (ox, oy) = self.img_origin();
-        let to_screen = |(x, y): (i32, i32)| {
-            (
-                ox + (x as f64 + 0.5) * self.zoom,
-                oy + (y as f64 + 0.5) * self.zoom,
-            )
-        };
-        let (x0, y0) = to_screen(start);
-        let (x1, y1) = to_screen(cur);
         let ctx = ui.ctx;
-        let c = self.primary;
+        let prim = self.primary;
+        let fill = self.secondary;
+        let mode = self.shape_mode;
+        let size = self.brush_size.max(1) as f64;
+        let zoom = self.zoom;
+        let set_color = |c: Color| {
+            ctx.set_source_rgba(
+                c[0] as f64 / 255.0,
+                c[1] as f64 / 255.0,
+                c[2] as f64 / 255.0,
+                c[3] as f64 / 255.0,
+            );
+        };
         let _ = ctx.save();
-        ctx.set_source_rgba(
-            c[0] as f64 / 255.0,
-            c[1] as f64 / 255.0,
-            c[2] as f64 / 255.0,
-            0.85,
-        );
-        let lw = (self.brush_size as f64 * self.zoom).max(1.0);
-        ctx.set_line_width(lw);
         match self.tool {
             Tool::Line => {
+                let x0 = ox + (start.0 as f64 + 0.5) * zoom;
+                let y0 = oy + (start.1 as f64 + 0.5) * zoom;
+                let x1 = ox + (cur.0 as f64 + 0.5) * zoom;
+                let y1 = oy + (cur.1 as f64 + 0.5) * zoom;
+                set_color(prim);
+                ctx.set_line_width((size * zoom).max(1.0));
+                ctx.set_line_cap(cairo::LineCap::Round);
+                ctx.new_path();
                 ctx.move_to(x0, y0);
                 ctx.line_to(x1, y1);
                 let _ = ctx.stroke();
             }
             Tool::Rectangle => {
-                let (rx, ry) = (x0.min(x1), y0.min(y1));
-                let (rw, rh) = ((x1 - x0).abs(), (y1 - y0).abs());
-                if self.shape_mode != ShapeMode::Outline {
-                    let s = self.secondary;
-                    ctx.set_source_rgba(
-                        s[0] as f64 / 255.0,
-                        s[1] as f64 / 255.0,
-                        s[2] as f64 / 255.0,
-                        0.5,
-                    );
-                    ctx.rectangle(rx, ry, rw, rh);
-                    let _ = ctx.fill();
-                    ctx.set_source_rgba(
-                        c[0] as f64 / 255.0,
-                        c[1] as f64 / 255.0,
-                        c[2] as f64 / 255.0,
-                        0.85,
-                    );
-                }
-                if self.shape_mode != ShapeMode::Filled {
-                    ctx.rectangle(rx, ry, rw, rh);
-                    let _ = ctx.stroke();
+                // Same bounds/raster semantics as rect_shape: the
+                // drag spans both endpoint pixels (span includes
+                // +1 px), and the outline is an inside band of
+                // `brush_size` pixels rather than a centred stroke.
+                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                let sr = img_to_screen_rect(r, ox, oy, zoom);
+                let bw = size * zoom;
+                let inner = {
+                    let iw = sr.w - 2.0 * bw;
+                    let ih = sr.h - 2.0 * bw;
+                    if iw > 0.0 && ih > 0.0 {
+                        Some(Rect::new(sr.x + bw, sr.y + bw, iw, ih))
+                    } else {
+                        None
+                    }
+                };
+                match mode {
+                    ShapeMode::Filled => {
+                        set_color(fill);
+                        ctx.new_path();
+                        ctx.rectangle(sr.x, sr.y, sr.w, sr.h);
+                        let _ = ctx.fill();
+                    }
+                    ShapeMode::Outline => {
+                        set_color(prim);
+                        ctx.new_path();
+                        ctx.rectangle(sr.x, sr.y, sr.w, sr.h);
+                        if let Some(ir) = inner {
+                            ctx.rectangle(ir.x, ir.y, ir.w, ir.h);
+                        }
+                        ctx.set_fill_rule(cairo::FillRule::EvenOdd);
+                        let _ = ctx.fill();
+                    }
+                    ShapeMode::Both => {
+                        set_color(prim);
+                        ctx.new_path();
+                        ctx.rectangle(sr.x, sr.y, sr.w, sr.h);
+                        let _ = ctx.fill();
+                        if let Some(ir) = inner {
+                            set_color(fill);
+                            ctx.new_path();
+                            ctx.rectangle(ir.x, ir.y, ir.w, ir.h);
+                            let _ = ctx.fill();
+                        }
+                    }
                 }
             }
             Tool::Ellipse => {
-                let (cx, cy) = ((x0 + x1) / 2.0, (y0 + y1) / 2.0);
-                let (rx, ry) = (((x1 - x0) / 2.0).abs(), ((y1 - y0) / 2.0).abs());
-                ctx.translate(cx, cy);
-                ctx.scale(rx.max(0.1), ry.max(0.1));
-                ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
-                if self.shape_mode != ShapeMode::Outline {
-                    let s = self.secondary;
-                    ctx.set_source_rgba(
-                        s[0] as f64 / 255.0,
-                        s[1] as f64 / 255.0,
-                        s[2] as f64 / 255.0,
-                        0.5,
-                    );
-                    let _ = ctx.fill();
-                }
-                if self.shape_mode != ShapeMode::Filled {
-                    ctx.set_source_rgba(
-                        c[0] as f64 / 255.0,
-                        c[1] as f64 / 255.0,
-                        c[2] as f64 / 255.0,
-                        0.85,
-                    );
-                    ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
-                    let _ = ctx.stroke();
+                // Same ellipse/border geometry as ellipse_shape:
+                // outer ellipse inscribed in the pixel-span rect,
+                // outline band = outer minus ellipse shrunk by
+                // brush_size pixels, exact fill/outline colours.
+                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                let sr = img_to_screen_rect(r, ox, oy, zoom);
+                let cx = sr.x + sr.w / 2.0;
+                let cy = sr.y + sr.h / 2.0;
+                let rx = sr.w / 2.0;
+                let ry = sr.h / 2.0;
+                let bw = size * zoom;
+                let (irx, iry) = (rx - bw, ry - bw);
+                match mode {
+                    ShapeMode::Filled => {
+                        set_color(fill);
+                        ctx.new_path();
+                        ellipse_subpath(ctx, cx, cy, rx, ry);
+                        let _ = ctx.fill();
+                    }
+                    ShapeMode::Outline => {
+                        set_color(prim);
+                        ctx.new_path();
+                        ellipse_subpath(ctx, cx, cy, rx, ry);
+                        ellipse_subpath(ctx, cx, cy, irx, iry);
+                        ctx.set_fill_rule(cairo::FillRule::EvenOdd);
+                        let _ = ctx.fill();
+                    }
+                    ShapeMode::Both => {
+                        set_color(prim);
+                        ctx.new_path();
+                        ellipse_subpath(ctx, cx, cy, rx, ry);
+                        let _ = ctx.fill();
+                        if irx > 0.0 && iry > 0.0 {
+                            set_color(fill);
+                            ctx.new_path();
+                            ellipse_subpath(ctx, cx, cy, irx, iry);
+                            let _ = ctx.fill();
+                        }
+                    }
                 }
             }
             _ => {}
@@ -4293,6 +4335,22 @@ fn intersect_rect(a: Rect, b: Rect) -> Rect {
     Rect::new(x0, y0, (x1 - x0).max(0.0), (y1 - y0).max(0.0))
 }
 
+/// Add an ellipse subpath (cubic Bezier approximation) in the
+/// current user-space coordinates. Used by the shape preview so
+/// outline thickness is not distorted by a non-uniform scale.
+fn ellipse_subpath(ctx: &cairo::Context, cx: f64, cy: f64, rx: f64, ry: f64) {
+    if rx <= 0.0 || ry <= 0.0 {
+        return;
+    }
+    let k = 0.552_284_749_830_793_6;
+    ctx.move_to(cx + rx, cy);
+    ctx.curve_to(cx + rx, cy + k * ry, cx + k * rx, cy + ry, cx, cy + ry);
+    ctx.curve_to(cx - k * rx, cy + ry, cx - rx, cy + k * ry, cx - rx, cy);
+    ctx.curve_to(cx - rx, cy - k * ry, cx - k * rx, cy - ry, cx, cy - ry);
+    ctx.curve_to(cx + k * rx, cy - ry, cx + rx, cy - k * ry, cx + rx, cy);
+    ctx.close_path();
+}
+
 fn img_to_screen_rect(r: IRect, ox: f64, oy: f64, zoom: f64) -> Rect {
     Rect::new(
         ox + r.x as f64 * zoom,
@@ -5363,6 +5421,60 @@ mod tests {
             ("3840", "2160"),
             "preset applied after dialog restored"
         );
+    }
+
+    #[test]
+    fn ellipse_preview_matches_committed_geometry_and_colors() {
+        // Preview of a Both-mode ellipse with 3px red outline and
+        // blue fill must cover the same pixel-span bounds as the
+        // committed raster, with solid fill and inside border band.
+        let mut app = test_app();
+        app.canvas_rect = Rect::new(0.0, 0.0, 100.0, 80.0);
+        app.zoom = 1.0;
+        app.pan = (0.0, 0.0);
+        app.set_tool(Tool::Ellipse);
+        app.shape_mode = ShapeMode::Both;
+        app.primary = [255, 0, 0, 255];
+        app.secondary = [0, 0, 255, 255];
+        app.brush_size = 3;
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 100, 80).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.paint();
+            let mut st = UiState::new();
+            let ui = Ui::new(&ctx, &mut st);
+            app.draw_shape_preview(&ui, (10, 10), (40, 30));
+        }
+        // Bounds match IRect::span(10,10,40,30) = 31x21 px: x 10..=40,
+        // y 10..=30 (the old scaled-stroke preview was distorted).
+        let mut min_x = 100;
+        let mut min_y = 80;
+        let mut max_x = 0;
+        let mut max_y = 0;
+        for y in 0..80 {
+            for x in 0..100 {
+                let c = read_surface_rgba(&mut surf, x, y);
+                if c != [255, 255, 255, 255] {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                }
+            }
+        }
+        assert_eq!((min_x, min_y, max_x, max_y), (10, 10, 40, 30));
+        // Solid fill at the centre; red on the inside band at all
+        // four extremes (edge pixels are antialiased by Cairo, so
+        // allow a few blended levels there).
+        assert_eq!(read_surface_rgba(&mut surf, 25, 20), [0, 0, 255, 255]);
+        let is_red = |c: [u8; 4]| c[0] >= 235 && c[1] <= 24 && c[2] <= 24;
+        for (x, y) in [(10, 20), (40, 20), (25, 10), (25, 30)] {
+            let c = read_surface_rgba(&mut surf, x, y);
+            assert!(is_red(c), "border pixel ({x},{y}) = {c:?}");
+        }
+        // Interior just inside the 3px band is solid fill.
+        assert_eq!(read_surface_rgba(&mut surf, 18, 20), [0, 0, 255, 255]);
     }
 
     /// Deterministic GUI fuzz: seeded random pointer drags, tool

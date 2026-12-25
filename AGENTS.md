@@ -38,6 +38,11 @@ never re-implements pixel semantics (crop/paste/history live in
 core). `Document::push_history(label)` *before* mutating; brush
 strokes push once at press and draw through `stroke_line` until
 release. Shapes/select preview in the frontend, commit at release.
+Shape previews mirror the committed raster geometry/colours:
+`IRect::span` pixel bounds, `brush_size` inside outline band
+(even-odd ring / outer-fill-then-inner-fill), exact primary/secondary
+colours; ellipse paths are cubic Beziers in user space (no
+scaled-CTM stroke, which distorted thickness).
 
 ## Load-bearing behaviours
 
