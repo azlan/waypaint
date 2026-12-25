@@ -504,6 +504,39 @@ fn picker_field(
     (out, up_hit, down_hit)
 }
 
+/// 44x27 thumbnail surface for the Layers panel, sampled (nearest)
+/// from the raster. Layer surfaces are only ever drawn at thumb
+/// size, so keeping full-resolution copies per layer (8M px
+/// conversions on a 4K canvas) was pure waste.
+fn raster_to_thumb(r: &Raster) -> cairo::ImageSurface {
+    let (tw, th) = (44i32, 27i32);
+    let mut surf =
+        cairo::ImageSurface::create(cairo::Format::ARgb32, tw, th).expect("cairo surface");
+    let stride = surf.stride().max(0) as usize;
+    if r.w > 0 && r.h > 0 {
+        if let Ok(mut data) = surf.data() {
+            let d: &mut [u8] = &mut data;
+            for ty in 0..th as usize {
+                let sy = ((ty * r.h as usize) / th as usize).min(r.h as usize - 1);
+                for tx in 0..tw as usize {
+                    let sx = ((tx * r.w as usize) / tw as usize).min(r.w as usize - 1);
+                    let c = r.get(sx as i32, sy as i32).unwrap_or(TRANSPARENT);
+                    let a = c[3] as u32;
+                    let di = ty * stride + tx * 4;
+                    if di + 3 < d.len() {
+                        d[di] = (c[2] as u32 * a / 255) as u8;
+                        d[di + 1] = (c[1] as u32 * a / 255) as u8;
+                        d[di + 2] = (c[0] as u32 * a / 255) as u8;
+                        d[di + 3] = c[3];
+                    }
+                }
+            }
+        }
+    }
+    surf.mark_dirty();
+    surf
+}
+
 fn panel_header(ui: &Ui, rect: Rect, text: &str) {
     ui.fill(
         Rect::new(rect.x, rect.y, rect.w, 24.0),
@@ -694,25 +727,103 @@ impl App {
     }
 
     fn ensure_surfaces(&mut self) {
-        let stale = self.surfaces_dirty
-            || match &self.composite_surface {
-                Some(s) => {
-                    s.width() != self.doc.w.max(1) as i32 || s.height() != self.doc.h.max(1) as i32
-                }
-                None => true,
+        let size_mismatch = match &self.composite_surface {
+            Some(s) => {
+                s.width() != self.doc.w.max(1) as i32 || s.height() != self.doc.h.max(1) as i32
             }
-            || self.layer_surfaces.len() != self.doc.layers.len();
-        if !stale {
+            None => true,
+        };
+        let layers_ok = self.layer_surfaces.len() == self.doc.layers.len()
+            && self.layer_surfaces.iter().all(|s| s.is_some());
+        if self.surfaces_dirty || size_mismatch || !layers_ok {
+            // Full rebuild (open/undo/structural changes): one-off cost.
+            self.composite_surface = Some(raster_to_surface(&self.doc.composite()));
+            self.layer_surfaces = self
+                .doc
+                .layers
+                .iter()
+                .map(|l| Some(raster_to_thumb(&l.raster)))
+                .collect();
+            self.surfaces_dirty = false;
+            self.dirty_region = None;
             return;
         }
-        self.composite_surface = Some(raster_to_surface(&self.doc.composite()));
-        self.layer_surfaces = self
-            .doc
-            .layers
-            .iter()
-            .map(|l| raster_to_surface(&l.raster))
-            .collect();
-        self.surfaces_dirty = false;
+        if let Some(region) = self.dirty_region.take() {
+            self.update_region_surfaces(region);
+        }
+    }
+
+    /// Accumulate changed image pixels (a stroke segment) so the
+    /// next frame only rewrites that region of the cached surfaces.
+    fn mark_region_dirty(&mut self, region: (i32, i32, i32, i32)) {
+        self.dirty_region = Some(match self.dirty_region {
+            Some((x0, y0, x1, y1)) => (
+                x0.min(region.0),
+                y0.min(region.1),
+                x1.max(region.2),
+                y1.max(region.3),
+            ),
+            None => region,
+        });
+        self.dirty = true;
+    }
+
+    /// Composite-only change (layer visibility/opacity): rewrite
+    /// the whole composite surface, layer surfaces stay valid.
+    fn mark_composite_dirty(&mut self) {
+        self.mark_region_dirty((0, 0, self.doc.w as i32, self.doc.h as i32));
+    }
+
+    fn update_region_surfaces(&mut self, region: (i32, i32, i32, i32)) {
+        let x0 = region.0.max(0);
+        let y0 = region.1.max(0);
+        let x1 = region.2.min(self.doc.w as i32);
+        let y1 = region.3.min(self.doc.h as i32);
+        if x1 <= x0 || y1 <= y0 {
+            return;
+        }
+        let active = self.doc.active.min(self.doc.layers.len() - 1);
+        let thumb = raster_to_thumb(&self.doc.layers[active].raster);
+        if let Some(slot) = self.layer_surfaces.get_mut(active) {
+            *slot = Some(thumb);
+        }
+        // Composite: recompute each changed pixel from the stack.
+        if let Some(surf) = &mut self.composite_surface {
+            let stride = surf.stride().max(0) as usize;
+            let w = self.doc.w as usize;
+            if let Ok(mut data) = surf.data() {
+                let d: &mut [u8] = &mut data;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let mut acc: Color = TRANSPARENT;
+                        for layer in &self.doc.layers {
+                            if !layer.visible {
+                                continue;
+                            }
+                            let i = (y as usize * w + x as usize) * 4;
+                            let c = &layer.raster.px[i..i + 4];
+                            let a = if layer.opacity >= 1.0 {
+                                c[3]
+                            } else {
+                                (c[3] as f64 * layer.opacity).round() as u8
+                            };
+                            if a > 0 {
+                                acc = blend_over(acc, [c[0], c[1], c[2], a]);
+                            }
+                        }
+                        let di = y as usize * stride + x as usize * 4;
+                        if di + 3 < d.len() {
+                            let a = acc[3] as u32;
+                            d[di] = (acc[2] as u32 * a / 255) as u8;
+                            d[di + 1] = (acc[1] as u32 * a / 255) as u8;
+                            d[di + 2] = (acc[0] as u32 * a / 255) as u8;
+                            d[di + 3] = acc[3];
+                        }
+                    }
+                }
+            }
+            surf.mark_dirty();
+        }
     }
 
     // ---- menus ----
@@ -1415,7 +1526,7 @@ impl App {
             // Thumbnail.
             let thumb = Rect::new(row.x + 4.0, row.y + 3.0, 44.0, row.h - 6.0);
             ui.fill_rrect(thumb, 2.0, ui.st.palette.surface);
-            if let Some(surf) = self.layer_surfaces.get(idx) {
+            if let Some(surf) = self.layer_surfaces.get(idx).and_then(|o| o.as_ref()) {
                 let _ = ui.ctx.save();
                 ui.ctx.rectangle(thumb.x, thumb.y, thumb.w, thumb.h);
                 let _ = ui.ctx.clip();
@@ -1451,7 +1562,7 @@ impl App {
             let mut v = vis;
             if ui.checkbox(&format!("layer-vis-{idx}"), vis_rect, "Vis", &mut v) {
                 self.doc.layers[idx].visible = v;
-                self.mark_canvas_dirty();
+                self.mark_composite_dirty();
             }
             let click_rect = Rect::new(row.x, row.y, row.w - 56.0, row.h);
             if ui.pressed(&format!("layer-row-{idx}"), click_rect) {
@@ -1485,7 +1596,7 @@ impl App {
             self.opacity_str = tmp.clone();
             if let Ok(p) = tmp.trim().parse::<f64>() {
                 self.doc.active_layer_mut().opacity = (p / 100.0).clamp(0.0, 1.0);
-                self.mark_canvas_dirty();
+                self.mark_composite_dirty();
             }
         }
         ui.text(
@@ -1660,18 +1771,26 @@ impl App {
             let rows = (clip.h / cell).ceil() as i32 + 1;
             let x0 = (clip.x / cell).floor() as i32;
             let y0 = (clip.y / cell).floor() as i32;
-            for r in 0..rows {
-                for c in 0..cols {
-                    let col = if (x0 + c + y0 + r) % 2 == 0 { c1 } else { c2 };
-                    ctx.set_source_rgb(col.0, col.1, col.2);
-                    ctx.rectangle(
-                        clip.x + c as f64 * cell - (clip.x - (x0 as f64 * cell)),
-                        clip.y + r as f64 * cell - (clip.y - (y0 as f64 * cell)),
-                        cell + 0.5,
-                        cell + 0.5,
-                    );
-                    let _ = ctx.fill();
+            // Two batched path fills (one per colour) instead of a
+            // fill call per cell: ~19k cells at 4K viewport size.
+            for parity in 0..2 {
+                let col = if parity == 0 { c1 } else { c2 };
+                ctx.set_source_rgb(col.0, col.1, col.2);
+                ctx.new_path();
+                for r in 0..rows {
+                    for c in 0..cols {
+                        if (x0 + c + y0 + r).rem_euclid(2) != parity {
+                            continue;
+                        }
+                        ctx.rectangle(
+                            clip.x + c as f64 * cell - (clip.x - (x0 as f64 * cell)),
+                            clip.y + r as f64 * cell - (clip.y - (y0 as f64 * cell)),
+                            cell + 0.5,
+                            cell + 0.5,
+                        );
+                    }
                 }
+                let _ = ctx.fill();
             }
             let _ = ctx.restore();
         }
@@ -1918,7 +2037,13 @@ impl App {
         } else {
             stamp(raster, x, y, size, col);
         }
-        self.mark_canvas_dirty();
+        let half = (size as i32) / 2;
+        self.mark_region_dirty((
+            x - half - 1,
+            y - half - 1,
+            x - half + size as i32 + 1,
+            y - half + size as i32 + 1,
+        ));
     }
 
     fn stroke_line(&mut self, x0: i32, y0: i32, x1: i32, y1: i32, erase: bool) {
@@ -1950,7 +2075,13 @@ impl App {
         } else {
             waypaint_core::draw_line(raster, x0, y0, x1, y1, size, col);
         }
-        self.mark_canvas_dirty();
+        let half = (size as i32) / 2;
+        self.mark_region_dirty((
+            x0.min(x1) - half - 1,
+            y0.min(y1) - half - 1,
+            x0.max(x1) - half + size as i32 + 1,
+            y0.max(y1) - half + size as i32 + 1,
+        ));
     }
 
     fn commit_shape(&mut self, start: (i32, i32), cur: (i32, i32)) {
@@ -1965,6 +2096,24 @@ impl App {
             Tool::Rectangle => "Rectangle",
             Tool::Ellipse => "Ellipse",
             _ => "Shape",
+        };
+        let half = (size as i32) / 2;
+        let region = match self.tool {
+            Tool::Line => (
+                start.0.min(cur.0) - half - 1,
+                start.1.min(cur.1) - half - 1,
+                start.0.max(cur.0) - half + size as i32 + 1,
+                start.1.max(cur.1) - half + size as i32 + 1,
+            ),
+            _ => {
+                let r = IRect::span(start.0, start.1, cur.0, cur.1);
+                (
+                    r.x - half - 1,
+                    r.y - half - 1,
+                    r.right() + half + 1,
+                    r.bottom() + half + 1,
+                )
+            }
         };
         self.doc.push_history(label);
         let raster = &mut self.doc.active_layer_mut().raster;
@@ -1982,7 +2131,7 @@ impl App {
             }
             _ => {}
         }
-        self.mark_canvas_dirty();
+        self.mark_region_dirty(region);
         self.status_msg = format!("{label} drawn");
     }
 
@@ -3115,7 +3264,7 @@ impl App {
                 }
             }
         });
-        self.mark_canvas_dirty();
+        self.mark_region_dirty((r.x, r.y, r.right(), r.bottom()));
         self.status_msg = "Selection cleared".into();
     }
 
@@ -3739,6 +3888,51 @@ mod tests {
         );
         // Inside the canvas the black image pixel (86,42) renders.
         assert_eq!(px(395, 120), [0, 0, 0, 255]);
+    }
+
+    /// Perf probe (ignored by default): times draw_canvas frames
+    /// for a brush stroke on a 3840x2160 two-layer document.
+    /// Run: cargo test -p waypaint bench_4k_stroke -- --ignored --nocapture
+    #[test]
+    #[ignore = "bench: run with --ignored --nocapture"]
+    fn bench_4k_stroke() {
+        let mut app = test_app();
+        app.doc = Document::new(3840, 2160, Some(WHITE));
+        app.doc.add_layer("Layer");
+        app.canvas_rect = Rect::new(104.0, 94.0, 1600.0, 900.0);
+        app.zoom = 0.4;
+        app.pan = (100.0, 50.0);
+        let mut st = UiState::new();
+        let frame = |app: &mut App, st: &mut UiState| {
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1760, 1040).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let rect = app.canvas_rect;
+            let mut ui = Ui::new(&ctx, st);
+            ui.begin_frame();
+            app.draw_canvas(&mut ui, rect);
+            ui.end_frame();
+        };
+        // First frame: press (pushes history clone + stamp).
+        st.on_press(300.0, 300.0);
+        app.left_down = true;
+        let t = std::time::Instant::now();
+        frame(&mut app, &mut st);
+        let first_ms = t.elapsed().as_secs_f64() * 1000.0;
+        // Motion frames: stroke segments across the canvas.
+        let mut worst = 0f64;
+        let mut total = 0f64;
+        for i in 1..=8 {
+            st.on_move(300.0 + i as f64 * 40.0, 300.0 + (i % 3) as f64 * 30.0);
+            let t = std::time::Instant::now();
+            frame(&mut app, &mut st);
+            let ms = t.elapsed().as_secs_f64() * 1000.0;
+            worst = worst.max(ms);
+            total += ms;
+        }
+        eprintln!(
+            "BENCH 4k stroke: first={first_ms:.1}ms motion_avg={:.1}ms motion_worst={worst:.1}ms",
+            total / 8.0
+        );
     }
 
     #[test]

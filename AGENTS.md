@@ -64,6 +64,14 @@ release. Shapes/select preview in the frontend, commit at release.
   text); a paste that expands the canvas switches the view to
   device-pixel zoom (1 image px = 1 device px, nearest) so
   screenshots render pixel-perfect.
+- Perf (4K canvases): cairo surfaces are cached (composite at
+  full res, layers as 44x27 thumbnails). Strokes/shapes/clear
+  mark only the changed region (`mark_region_dirty`); the next
+  frame rewrites just that region of the active thumbnail +
+  composite instead of reconverting every layer (268ms -> ~6ms
+  per motion frame at 3840x2160; bench: `bench_4k_stroke`
+  ignored test). Full rebuilds happen only on structural
+  changes (open/undo/crop/resize/layers) via `mark_canvas_dirty`.
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 

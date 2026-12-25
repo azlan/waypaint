@@ -199,10 +199,17 @@ pub struct App {
     pub alt_down: bool,
     pub press_double: bool,
     pub last_click: Option<(Instant, f64, f64)>,
-    /// Composite/layer cairo surfaces, rebuilt when `surfaces_dirty`.
+    /// Composite cairo surface (full canvas) + per-layer
+    /// thumbnail surfaces. `surfaces_dirty` = full
+    /// rebuild needed (structural change); `dirty_region` = only
+    /// these image pixels changed (a stroke segment) and just
+    /// that region of the active-layer + composite surfaces is
+    /// rewritten -- the difference between 270ms and ~5ms frames
+    /// on a 4K canvas.
     pub composite_surface: Option<cairo::ImageSurface>,
-    pub layer_surfaces: Vec<cairo::ImageSurface>,
+    pub layer_surfaces: Vec<Option<cairo::ImageSurface>>,
     pub surfaces_dirty: bool,
+    pub dirty_region: Option<(i32, i32, i32, i32)>,
     pub layers_scroll: f64,
     pub history_scroll: f64,
     /// History current index last drawn (auto-scroll trigger).
@@ -303,6 +310,7 @@ impl App {
             composite_surface: None,
             layer_surfaces: Vec::new(),
             surfaces_dirty: true,
+            dirty_region: None,
             layers_scroll: 0.0,
             history_scroll: 0.0,
             history_seen: -1,

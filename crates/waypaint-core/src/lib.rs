@@ -121,25 +121,53 @@ impl Raster {
     pub fn crop(&self, rect: IRect) -> Raster {
         let r = rect.clamp(self.w, self.h);
         let mut out = Raster::transparent(r.w, r.h);
-        for row in 0..r.h as i32 {
-            for col in 0..r.w as i32 {
-                if let Some(c) = self.get(r.x + col, r.y + row) {
-                    out.set(col, row, c);
-                }
-            }
+        if r.is_empty() {
+            return out;
+        }
+        // Row memcpy: the clamped rect is fully in bounds.
+        let row_bytes = (r.w * 4) as usize;
+        for row in 0..r.h as usize {
+            let s = ((r.y as usize + row) * self.w as usize + r.x as usize) * 4;
+            let d = row * row_bytes;
+            out.px[d..d + row_bytes].copy_from_slice(&self.px[s..s + row_bytes]);
         }
         out
     }
 
     /// Blend `src` over this raster at `(ox, oy)` (may be negative;
-    /// clipped). Returns the src rect actually used.
+    /// clipped). Fast paths per pixel: transparent src is skipped,
+    /// opaque src (or transparent dst) is a straight copy -- the
+    /// common case for full-canvas layers, turning this into row
+    /// memcpy instead of per-pixel float blending.
     pub fn paste_over(&mut self, src: &Raster, ox: i32, oy: i32) {
-        for y in 0..src.h as i32 {
-            for x in 0..src.w as i32 {
-                if let Some(c) = src.get(x, y) {
-                    if c[3] > 0 {
-                        self.blend(ox + x, oy + y, c);
-                    }
+        // Intersection of the placed src with the dst bounds.
+        let dx0 = ox.max(0);
+        let dy0 = oy.max(0);
+        let dx1 = (ox + src.w as i32).min(self.w as i32);
+        let dy1 = (oy + src.h as i32).min(self.h as i32);
+        if dx1 <= dx0 || dy1 <= dy0 {
+            return;
+        }
+        let (sx0, sy0) = ((dx0 - ox) as usize, (dy0 - oy) as usize);
+        let cols = (dx1 - dx0) as usize;
+        let dw = self.w as usize * 4;
+        let sw = src.w as usize * 4;
+        for row in 0..(dy1 - dy0) as usize {
+            let dy = dy0 as usize + row;
+            let sy = sy0 + row;
+            let dstart = dy * dw + dx0 as usize * 4;
+            let drow = &mut self.px[dstart..dstart + cols * 4];
+            let srow = &src.px[sy * sw + sx0 * 4..sy * sw + (sx0 + cols) * 4];
+            for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
+                let sa = s[3];
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 || d[3] == 0 {
+                    d.copy_from_slice(s);
+                } else {
+                    let out = blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], sa]);
+                    d.copy_from_slice(&out);
                 }
             }
         }
@@ -149,15 +177,22 @@ impl Raster {
     /// (shift_x, shift_y) (the rest transparent).
     pub fn resized(&self, nw: u32, nh: u32, shift_x: i32, shift_y: i32) -> Raster {
         let mut out = Raster::transparent(nw, nh);
-        for y in 0..self.h as i32 {
-            for x in 0..self.w as i32 {
-                let (dx, dy) = (x + shift_x, y + shift_y);
-                if dx >= 0 && dy >= 0 && (dx as u32) < nw && (dy as u32) < nh {
-                    if let Some(c) = self.get(x, y) {
-                        out.set(dx, dy, c);
-                    }
-                }
-            }
+        // Source/destination intersection of the shifted placement.
+        let sx0 = (-shift_x).max(0);
+        let sy0 = (-shift_y).max(0);
+        let sx1 = (nw as i32 - shift_x).min(self.w as i32);
+        let sy1 = (nh as i32 - shift_y).min(self.h as i32);
+        if sx1 <= sx0 || sy1 <= sy0 {
+            return out;
+        }
+        let cols = (sx1 - sx0) as usize;
+        let row_bytes = cols * 4;
+        for row in 0..(sy1 - sy0) as usize {
+            let s = ((sy0 as usize + row) * self.w as usize + sx0 as usize) * 4;
+            let d = (((sy0 + row as i32 + shift_y) as usize) * nw as usize
+                + (sx0 + shift_x) as usize)
+                * 4;
+            out.px[d..d + row_bytes].copy_from_slice(&self.px[s..s + row_bytes]);
         }
         out
     }
@@ -878,6 +913,10 @@ mod tests {
         let (ox, oy) = doc.paste(&src, 3, 3, "Pasted");
         assert_eq!((ox, oy), (3, 3));
         assert_eq!((doc.w, doc.h), (10, 10));
+        // Pixels land at the requested offset (not shifted to 0,0).
+        assert_eq!(doc.layers[1].raster.get(3, 3), Some([1, 2, 3, 255]));
+        assert_eq!(doc.layers[1].raster.get(6, 6), Some([1, 2, 3, 255]));
+        assert_eq!(doc.layers[1].raster.get(2, 3), Some(TRANSPARENT));
     }
 
     #[test]
