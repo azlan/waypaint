@@ -1264,6 +1264,7 @@ impl App {
                 content_h,
             );
             let first_canvas = self.canvas_rect.w == 0.0;
+            let viewport_changed = !first_canvas && self.canvas_rect != canvas_rect;
             self.canvas_rect = canvas_rect;
             if first_canvas {
                 if self.fit_first_layout {
@@ -1275,6 +1276,11 @@ impl App {
                     self.zoom_100_centered();
                 }
                 self.fit_first_layout = false;
+            } else if viewport_changed {
+                // Window maximized/restored/resized: keep the canvas
+                // centred at the current zoom instead of leaving it
+                // anchored to the old top-left viewport offset.
+                self.center_view(self.zoom);
             }
             ui.register_scroll("canvas", canvas_rect);
 
@@ -5168,6 +5174,46 @@ mod tests {
             } => (w.clone(), h.clone(), *clipboard),
             _ => panic!("expected New dialog"),
         }
+    }
+
+    #[test]
+    fn maximize_and_restore_recenter_canvas_at_same_zoom() {
+        let mut app = test_app();
+        app.doc = Document::new(800, 600, Some(WHITE));
+        app.scale = 2;
+        app.zoom = 0.5;
+        let draw = |app: &mut App, w: u32, h: u32| {
+            let surf =
+                cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).unwrap();
+            let ctx = cairo::Context::new(&surf).unwrap();
+            app.draw_frame(&ctx, w as f64, h as f64);
+        };
+        draw(&mut app, 800, 600);
+        app.pan = (-50.0, -30.0); // e.g. panned while small
+                                  // Maximize (same zoom, bigger viewport): canvas must be centred.
+        app.toplevel_maximized = true;
+        draw(&mut app, 1280, 800);
+        assert_eq!(app.zoom, 0.5, "maximize must not change zoom");
+        assert_eq!(app.zoom_percent(), 100);
+        assert_eq!(
+            app.pan,
+            (
+                (app.canvas_rect.w - 800.0 * 0.5) / 2.0,
+                (app.canvas_rect.h - 600.0 * 0.5) / 2.0
+            ),
+            "maximized viewport recentres the canvas"
+        );
+        // Restore back to the smaller window: still centred.
+        app.toplevel_maximized = false;
+        draw(&mut app, 800, 600);
+        assert_eq!(
+            app.pan,
+            (
+                (app.canvas_rect.w - 800.0 * 0.5) / 2.0,
+                (app.canvas_rect.h - 600.0 * 0.5) / 2.0
+            ),
+            "restored viewport recentres the canvas"
+        );
     }
 
     #[test]

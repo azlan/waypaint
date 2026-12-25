@@ -95,7 +95,9 @@ release. Shapes/select preview in the frontend, commit at release.
   dialog is taken out of `self.dialog` during the draw). Creating
   a new image and launching with the empty startup canvas show it
   at device-pixel 100% centred (no fit-zoom); only launching with
-  an image file fits to the window on first layout.
+  an image file fits to the window on first layout. When the window
+  viewport changes (maximize/restore/resize), the canvas recentres at
+  the current zoom instead of staying anchored to the old offset.
 
 ## Build / test / run
 
