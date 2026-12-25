@@ -87,6 +87,12 @@ release. Shapes/select preview in the frontend, commit at release.
   `bench_4k_move`, `bench_4k_ui_and_ops` (ignored tests).
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
+- New Image dialog: when the clipboard holds an image, Width/Height
+  default to its shadow-trimmed visible size (so a following paste
+  fits with no overflow prompt); a Preset dropdown offers standard
+  sizes plus a "Clipboard (W × H)" entry to switch back. Dialog
+  combo selections are applied after restoring the dialog (the
+  dialog is taken out of `self.dialog` during the draw).
 
 ## Build / test / run
 

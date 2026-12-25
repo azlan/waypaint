@@ -119,6 +119,9 @@ pub enum Dialog {
         w: String,
         h: String,
         bg: String,
+        /// Trimmed size of the clipboard image when the dialog was
+        /// opened (enables the "Clipboard (W × H)" preset).
+        clipboard: Option<(u32, u32)>,
     },
     Resize {
         w: String,
@@ -766,6 +769,60 @@ const BRUSH_SIZES: [&str; 12] = [
     "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64",
 ];
 
+/// Standard new-image presets (alternative to the clipboard size).
+const NEW_PRESETS: [(u32, u32, &str); 9] = [
+    (640, 480, "640 × 480"),
+    (800, 600, "800 × 600"),
+    (1024, 768, "1024 × 768"),
+    (1280, 720, "1280 × 720 (HD)"),
+    (1920, 1080, "1920 × 1080 (Full HD)"),
+    (2560, 1440, "2560 × 1440 (QHD)"),
+    (3840, 2160, "3840 × 2160 (4K UHD)"),
+    (1080, 1080, "1080 × 1080 (Square)"),
+    (1080, 1920, "1080 × 1920 (Portrait)"),
+];
+
+fn new_size_options(clipboard: Option<(u32, u32)>) -> Vec<String> {
+    let mut opts = Vec::with_capacity(NEW_PRESETS.len() + 1);
+    if let Some((cw, ch)) = clipboard {
+        opts.push(format!("Clipboard ({cw} × {ch})"));
+    }
+    for (_, _, label) in NEW_PRESETS {
+        opts.push(label.to_string());
+    }
+    opts
+}
+
+fn new_size_option_dims(clipboard: Option<(u32, u32)>, idx: usize) -> Option<(u32, u32)> {
+    let offset = usize::from(clipboard.is_some());
+    if clipboard.is_some() && idx == 0 {
+        return clipboard;
+    }
+    NEW_PRESETS
+        .get(idx.saturating_sub(offset))
+        .map(|(w, h, _)| (*w, *h))
+}
+
+fn new_size_current_label(clipboard: Option<(u32, u32)>, w: &str, h: &str) -> String {
+    let cw = w.trim().parse::<u32>().ok();
+    let ch = h.trim().parse::<u32>().ok();
+    if let (Some(cw), Some(ch), Some((kw, kh))) = (cw, ch, clipboard) {
+        if cw == kw && ch == kh {
+            return format!("Clipboard ({kw} × {kh})");
+        }
+    }
+    if let (Some(cw), Some(ch)) = (cw, ch) {
+        if let Some((_, _, label)) = NEW_PRESETS
+            .iter()
+            .find(|(pw, ph, _)| *pw == cw && *ph == ch)
+        {
+            return (*label).to_string();
+        }
+        return format!("Custom ({cw} × {ch})");
+    }
+    "Custom".to_string()
+}
+
 const RGBA_IDS: [&str; 4] = ["rgba-0", "rgba-1", "rgba-2", "rgba-3"];
 const LAYER_BTN_IDS: [&str; 4] = ["layer-btn-0", "layer-btn-1", "layer-btn-2", "layer-btn-3"];
 
@@ -1177,6 +1234,7 @@ impl App {
         let dialog_open = dialog_taken.is_some();
         let mut dialog_closed = false;
         let mut ui_changed = false;
+        let mut combo_pick: Option<(String, usize)> = None;
         {
             let mut ui = Ui::new(ctx, &mut ui_state);
             ui.begin_frame();
@@ -1236,15 +1294,20 @@ impl App {
                 let dlg = dialog_taken.as_mut().unwrap();
                 dialog_closed = !self.draw_dialog(&mut ui, dlg, win, &mut actions);
             }
-            if let Some((id, idx)) = ui.combo_overlay() {
-                self.combo_chosen(&id, idx);
-            }
+            combo_pick = ui.combo_overlay();
             ui.end_frame();
             ui_changed = ui.st.changed;
         }
         self.menus_cache = Some(menus);
         self.ui = ui_state;
         self.dialog = if dialog_closed { None } else { dialog_taken };
+        // Apply combo selections after the dialog is restored: the
+        // dialog was taken out of `self.dialog` during the draw, so
+        // applying inside the frame silently dropped dialog combos
+        // (new-preset / new-bg).
+        if let Some((id, idx)) = combo_pick {
+            self.combo_chosen(&id, idx);
+        }
 
         // Text-field clipboard plumbing (ui toolkit queues these).
         if let Some(text) = self.ui.clipboard_out.take() {
@@ -1297,6 +1360,17 @@ impl App {
                 if let Some(Dialog::New { bg, .. }) = &mut self.dialog {
                     if let Some(b) = BGS.get(idx) {
                         *bg = b.to_string();
+                    }
+                }
+            }
+            "new-preset" => {
+                if let Some(Dialog::New {
+                    w, h, clipboard, ..
+                }) = &mut self.dialog
+                {
+                    if let Some((pw, ph)) = new_size_option_dims(*clipboard, idx) {
+                        *w = pw.to_string();
+                        *h = ph.to_string();
                     }
                 }
             }
@@ -3233,8 +3307,13 @@ impl App {
                 }
                 !close
             }
-            Dialog::New { w: ws, h: hs, bg } => {
-                let (content, x_clicked) = ui.dialog(win, "New Image", 340.0, 216.0);
+            Dialog::New {
+                w: ws,
+                h: hs,
+                bg,
+                clipboard,
+            } => {
+                let (content, x_clicked) = ui.dialog(win, "New Image", 360.0, 240.0);
                 let mut y = content.y + 4.0;
                 let row = |ui: &mut Ui,
                            label: &str,
@@ -3255,6 +3334,26 @@ impl App {
                     *y += 34.0;
                     out
                 };
+                let size_opts = new_size_options(*clipboard);
+                let size_cur = new_size_current_label(*clipboard, ws, hs);
+                ui.text(
+                    content.x,
+                    ui.line_top(Rect::new(content.x, y, 90.0, 26.0), 13.0),
+                    "Preset:",
+                    FontKind::Sans,
+                    13.0,
+                    ui.st.palette.text,
+                );
+                let combo_w = ui
+                    .combo_fit_width(&size_opts)
+                    .clamp(160.0, (content.w - 96.0).min(240.0));
+                ui.combo(
+                    "new-preset",
+                    Rect::new(content.x + 96.0, y + 1.0, combo_w, 24.0),
+                    &size_cur,
+                    &size_opts,
+                );
+                y += 34.0;
                 let ow = row(ui, "Width:", "new-w", ws, &mut y);
                 let oh = row(ui, "Height:", "new-h", hs, &mut y);
                 ui.text(
@@ -3585,13 +3684,46 @@ impl App {
         }
     }
 
+    /// Clipboard image bytes: cached own PNG or receive an external
+    /// offer through the stored connection.
+    fn fetch_clipboard_image(&mut self) -> Option<Vec<u8>> {
+        match self.own_clipboard_image() {
+            Some(b) => Some(b),
+            None => match self.conn_stored.clone() {
+                Some(conn) => self.clipboard_image(&conn),
+                None => None,
+            },
+        }
+    }
+
+    /// Size of the visible clipboard image (same shadow-trimmed
+    /// bounds that paste uses), if there is a decodable image.
+    fn clipboard_image_dims(&mut self) -> Option<(u32, u32)> {
+        if !self.clipboard_has_image() {
+            return None;
+        }
+        let bytes = self.fetch_clipboard_image()?;
+        let raster = waypaint_core::decode_bytes(&bytes).ok()?;
+        let (trimmed, _, _) = trim_transparent(raster);
+        Some((trimmed.w, trimmed.h))
+    }
+
     fn open_new_dialog(&mut self) {
+        // Default to the clipboard image's exact visible size so a
+        // following paste fits without an overflow prompt; the preset
+        // dropdown offers standard sizes instead.
+        let clipboard = self.clipboard_image_dims();
+        let (w, h) = clipboard.unwrap_or((800, 600));
+        let w = w.to_string();
+        let h = h.to_string();
+        let len = w.len();
         self.dialog = Some(Dialog::New {
-            w: "800".to_string(),
-            h: "600".to_string(),
+            w,
+            h,
             bg: "White".to_string(),
+            clipboard,
         });
-        self.ui.focus_field("new-w", 3, true);
+        self.ui.focus_field("new-w", len, true);
         self.mark_dirty();
     }
 
@@ -3899,13 +4031,7 @@ impl App {
     fn paste_image(&mut self) {
         // Own-clipboard cache needs no connection; external
         // offers receive through the stored connection.
-        let bytes = match self.own_clipboard_image() {
-            Some(b) => Some(b),
-            None => match self.conn_stored.clone() {
-                Some(conn) => self.clipboard_image(&conn),
-                None => None,
-            },
-        };
+        let bytes = self.fetch_clipboard_image();
         let Some(bytes) = bytes else {
             self.status_msg = "Clipboard has no image".into();
             self.mark_dirty();
@@ -5022,6 +5148,120 @@ mod tests {
         assert_eq!(app.doc.layers[0].opacity, 0.25);
         app.doc.undo().unwrap();
         assert_eq!(app.doc.layers[0].opacity, 1.0);
+    }
+
+    fn new_dialog_fields(app: &App) -> (String, String, Option<(u32, u32)>) {
+        match app.dialog.as_ref().expect("dialog open") {
+            Dialog::New {
+                w, h, clipboard, ..
+            } => (w.clone(), h.clone(), *clipboard),
+            _ => panic!("expected New dialog"),
+        }
+    }
+
+    #[test]
+    fn new_dialog_defaults_to_clipboard_image_size_and_fits_paste() {
+        let mut app = test_app();
+        app.open_new_dialog();
+        assert_eq!(
+            new_dialog_fields(&app),
+            ("800".into(), "600".into(), None),
+            "no clipboard image -> default 800x600"
+        );
+
+        // Shadow-padded 30x20 screenshot with 20x12 visible content.
+        let mut src = Raster::transparent(30, 20);
+        for y in 0..20 {
+            for x in 0..30 {
+                src.set(x, y, [0, 0, 0, 20]);
+            }
+        }
+        for y in 3..15 {
+            for x in 4..24 {
+                src.set(x, y, [10, 20, 30, 255]);
+            }
+        }
+        app.clipboard_png = waypaint_core::encode_png(src).unwrap();
+        app.own_clipboard = true;
+        app.open_new_dialog();
+        assert_eq!(
+            new_dialog_fields(&app),
+            ("20".into(), "12".into(), Some((20, 12))),
+            "New defaults to trimmed clipboard image size"
+        );
+
+        // Dropdown presets override the dimensions; the Clipboard
+        // entry restores them.
+        app.combo_chosen("new-preset", 0);
+        assert_eq!(new_dialog_fields(&app).0, "20");
+        assert_eq!(new_dialog_fields(&app).1, "12");
+        let preset_idx = NEW_PRESETS
+            .iter()
+            .position(|(w, h, _)| (*w, *h) == (1920, 1080))
+            .unwrap()
+            + 1; // clipboard option is index 0
+        app.combo_chosen("new-preset", preset_idx);
+        assert_eq!(
+            (
+                new_dialog_fields(&app).0.as_str(),
+                new_dialog_fields(&app).1.as_str()
+            ),
+            ("1920", "1080")
+        );
+        app.combo_chosen("new-preset", 0);
+
+        // Create with the clipboard size: pasting the same clipboard
+        // image then fits exactly with no expand prompt.
+        let (w, h, _) = new_dialog_fields(&app);
+        app.do_action(Action::NewConfirm {
+            w,
+            h,
+            bg: "White".to_string(),
+        });
+        app.dialog = None; // the Create button closes the dialog
+        app.paste_image();
+        assert!(app.dialog.is_none(), "clipboard image fits new canvas");
+        assert_eq!((app.doc.w, app.doc.h), (20, 12));
+        assert_eq!(app.doc.layers.len(), 2);
+        assert_eq!((app.doc.layers[1].ox, app.doc.layers[1].oy), (0, 0));
+        assert_eq!(app.doc.composite().get(19, 11), Some([10, 20, 30, 255]));
+    }
+
+    #[test]
+    fn new_dialog_preset_combo_selection_applies_through_frame() {
+        let mut app = test_app();
+        app.open_new_dialog();
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut click = |app: &mut App, x: f64, y: f64| {
+            app.ui.on_press(x, y);
+            app.left_down = true;
+            app.draw_frame(&ctx, 800.0, 600.0);
+            app.ui.on_release(x, y);
+            app.left_down = false;
+            app.draw_frame(&ctx, 800.0, 600.0);
+        };
+        // New dialog 360x240 centred in 800x600: panel (220,180),
+        // content (232,218); preset combo at (328, 223, w<=240, 24).
+        click(&mut app, 340.0, 233.0);
+        assert_eq!(app.ui.open_combo.as_deref(), Some("new-preset"));
+        // Dropdown list starts at y=249; item 6 (3840x2160) spans
+        // y=390..411, below dialog widgets in the padding area.
+        app.ui.on_press(350.0, 400.0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(350.0, 400.0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.open_combo, None);
+        assert_eq!(
+            (
+                new_dialog_fields(&app).0.as_str(),
+                new_dialog_fields(&app).1.as_str()
+            ),
+            ("3840", "2160"),
+            "preset applied after dialog restored"
+        );
     }
 
     /// Deterministic GUI fuzz: seeded random pointer drags, tool
