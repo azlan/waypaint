@@ -3874,6 +3874,9 @@ impl App {
                 };
                 self.doc = Document::new(nw, nh, background);
                 self.reset_view_after_doc_change();
+                // Show a new canvas at actual device-pixel 100%
+                // centered instead of auto-zooming to fit the window.
+                self.zoom_100_centered();
                 self.status_msg = format!("New image {nw}×{nh}");
             }
             Action::ResizeConfirm { w, h } => {
@@ -5157,6 +5160,30 @@ mod tests {
             } => (w.clone(), h.clone(), *clipboard),
             _ => panic!("expected New dialog"),
         }
+    }
+
+    #[test]
+    fn creating_new_image_uses_100_percent_zoom_centered() {
+        let mut app = test_app();
+        app.scale = 2; // 200% display: device-pixel 100% = logical 0.5
+        app.zoom = 3.25;
+        app.pan = (123.0, -45.0);
+        app.do_action(Action::NewConfirm {
+            w: "40".into(),
+            h: "30".into(),
+            bg: "White".into(),
+        });
+        assert_eq!((app.doc.w, app.doc.h), (40, 30));
+        assert_eq!(app.zoom, 0.5);
+        assert_eq!(app.zoom_percent(), 100);
+        assert_eq!(
+            app.pan,
+            (
+                (app.canvas_rect.w - 40.0 * 0.5) / 2.0,
+                (app.canvas_rect.h - 30.0 * 0.5) / 2.0
+            ),
+            "new canvas is centred at 100%, not fit-zoomed"
+        );
     }
 
     #[test]

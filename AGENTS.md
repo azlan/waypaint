@@ -92,7 +92,8 @@ release. Shapes/select preview in the frontend, commit at release.
   fits with no overflow prompt); a Preset dropdown offers standard
   sizes plus a "Clipboard (W × H)" entry to switch back. Dialog
   combo selections are applied after restoring the dialog (the
-  dialog is taken out of `self.dialog` during the draw).
+  dialog is taken out of `self.dialog` during the draw). Creating
+  a new image shows it at device-pixel 100% centred (no fit-zoom).
 
 ## Build / test / run
 
