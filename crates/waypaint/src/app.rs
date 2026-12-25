@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 use waygui::{
-    FieldOutcome, FontKind, MenuDef, MenuHit, MenuItem, Rect, Ui, UiState, PALETTE_DARK,
-    PALETTE_LIGHT,
+    CursorKind, FieldOutcome, FontKind, MenuDef, MenuHit, MenuItem, Rect, Ui, UiState,
+    PALETTE_DARK, PALETTE_LIGHT,
 };
 use waypaint_core::{
     blend_over, ellipse_shape, flood_fill, rect_shape, scale_alpha, stamp, stamp_erase,
@@ -2187,6 +2187,26 @@ impl App {
         // event instead of twice. Runs after the panels so their
         // widgets claim presses first.
         self.canvas_pointer(ui, rect);
+        // Register the canvas/active-drag cursor. Overlays drawn
+        // later (menus, dialogs, combo popups) push their own rects
+        // after this and therefore win where they overlap.
+        if matches!(self.drag, Some(Drag::Pan { .. }) | Some(Drag::Move { .. })) {
+            let win = Rect::new(0.0, 0.0, self.size.0 as f64, self.size.1 as f64);
+            ui.set_cursor(win, CursorKind::Grabbing);
+        } else {
+            let kind = match self.tool {
+                Tool::MoveLayer => CursorKind::Move,
+                Tool::Zoom => {
+                    if self.alt_down {
+                        CursorKind::ZoomOut
+                    } else {
+                        CursorKind::ZoomIn
+                    }
+                }
+                _ => CursorKind::Crosshair,
+            };
+            ui.set_cursor(rect, kind);
+        }
         self.ensure_surfaces();
         // Canvas backdrop.
         ui.fill(
@@ -3041,6 +3061,7 @@ impl App {
                 // Wheel/triangle pointer (drag).
                 let (px, py) = ui.st.pointer;
                 let wheel_rect = Rect::new(cx - 92.0, cy - 92.0, 184.0, 184.0);
+                ui.set_cursor(wheel_rect, CursorKind::Crosshair);
                 if ui.st.press.is_some_and(|(x, y)| wheel_rect.contains(x, y))
                     && !ui.st.press_claimed
                 {
@@ -5475,6 +5496,72 @@ mod tests {
         }
         // Interior just inside the 3px band is solid fill.
         assert_eq!(read_surface_rgba(&mut surf, 18, 20), [0, 0, 255, 255]);
+    }
+
+    #[test]
+    fn cursor_shapes_for_canvas_tools_widgets_and_dialog_overlay() {
+        let mut app = test_app();
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut draw = |app: &mut App| app.draw_frame(&ctx, 800.0, 600.0);
+        let at = |app: &App, x: f64, y: f64| {
+            app.ui
+                .cursor_rects
+                .iter()
+                .rev()
+                .find(|(r, _)| r.contains(x, y))
+                .map(|(_, k)| *k)
+        };
+        // Canvas: crosshair for drawing tools, Move for Move Layer,
+        // ZoomIn/ZoomOut for Zoom, Grabbing during a layer drag.
+        draw(&mut app);
+        assert_eq!(at(&app, 300.0, 300.0), Some(CursorKind::Crosshair));
+        app.set_tool(Tool::MoveLayer);
+        draw(&mut app);
+        assert_eq!(at(&app, 300.0, 300.0), Some(CursorKind::Move));
+        app.set_tool(Tool::Zoom);
+        draw(&mut app);
+        assert_eq!(at(&app, 300.0, 300.0), Some(CursorKind::ZoomIn));
+        app.alt_down = true;
+        draw(&mut app);
+        assert_eq!(at(&app, 300.0, 300.0), Some(CursorKind::ZoomOut));
+        app.alt_down = false;
+        app.set_tool(Tool::Brush);
+        app.drag = Some(Drag::Move { start: (0, 0) });
+        draw(&mut app);
+        assert_eq!(
+            at(&app, 300.0, 300.0),
+            Some(CursorKind::Grabbing),
+            "active Move Layer drag grabs"
+        );
+        app.drag = None;
+        draw(&mut app);
+        // Toolbar New button centre (34, 75) is pointer.
+        assert_eq!(at(&app, 34.0, 75.0), Some(CursorKind::Pointer));
+        // Modal dialog overlays the canvas with default cursor,
+        // while its fields/buttons keep text/pointer cursors.
+        app.dialog = Some(Dialog::New {
+            w: "800".into(),
+            h: "600".into(),
+            bg: "White".into(),
+            clipboard: None,
+        });
+        draw(&mut app);
+        assert_eq!(
+            at(&app, 240.0, 350.0),
+            Some(CursorKind::Default),
+            "dialog background must not leak canvas crosshair"
+        );
+        assert_eq!(
+            at(&app, 340.0, 265.0),
+            Some(CursorKind::Text),
+            "dialog width field is an I-beam"
+        );
+        assert_eq!(
+            at(&app, 436.0, 378.0),
+            Some(CursorKind::Pointer),
+            "dialog Cancel button is a pointer"
+        );
     }
 
     /// Deterministic GUI fuzz: seeded random pointer drags, tool

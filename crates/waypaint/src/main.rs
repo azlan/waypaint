@@ -16,7 +16,7 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use waygui::{Rect, UiState};
+use waygui::{CursorKind, Rect, UiState};
 use wayland_client::{
     delegate_noop,
     protocol::{
@@ -80,12 +80,16 @@ struct CursorDevice {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-#[allow(dead_code)]
 enum CursorShape {
     Arrow,
     Text,
     Pointer,
     Crosshair,
+    Move,
+    Grab,
+    Grabbing,
+    ZoomIn,
+    ZoomOut,
     EwResize,
     NsResize,
     NwseResize,
@@ -100,13 +104,70 @@ fn csd_edge_shape(x: f64, y: f64, w: f64, h: f64, maximized: bool) -> Option<Cur
     let e = 8.0;
     let (l, r, t, b) = (x < e, x > w - e, y < e, y > h - e);
     match (l, r, t, b) {
-        (true, _, true, _) => Some(CursorShape::NwseResize),
-        (_, true, true, _) => Some(CursorShape::NeswResize),
-        (true, _, _, true) => Some(CursorShape::NeswResize),
-        (_, true, _, true) => Some(CursorShape::NeswResize),
+        (true, _, true, _) => Some(CursorShape::NwseResize), // top-left \
+        (_, true, true, _) => Some(CursorShape::NeswResize), // top-right /
+        (true, _, _, true) => Some(CursorShape::NeswResize), // bottom-left /
+        (_, true, _, true) => Some(CursorShape::NwseResize), // bottom-right \
         (true, _, _, _) | (_, true, _, _) => Some(CursorShape::EwResize),
         (_, _, true, _) | (_, _, _, true) => Some(CursorShape::NsResize),
         _ => None,
+    }
+}
+
+fn cursor_shape_from_kind(kind: CursorKind) -> CursorShape {
+    match kind {
+        CursorKind::Default => CursorShape::Arrow,
+        CursorKind::Pointer => CursorShape::Pointer,
+        CursorKind::Text => CursorShape::Text,
+        CursorKind::Crosshair => CursorShape::Crosshair,
+        CursorKind::Move => CursorShape::Move,
+        CursorKind::Grab => CursorShape::Grab,
+        CursorKind::Grabbing => CursorShape::Grabbing,
+        CursorKind::ZoomIn => CursorShape::ZoomIn,
+        CursorKind::ZoomOut => CursorShape::ZoomOut,
+        CursorKind::EwResize => CursorShape::EwResize,
+        CursorKind::NsResize => CursorShape::NsResize,
+        CursorKind::NwseResize => CursorShape::NwseResize,
+        CursorKind::NeswResize => CursorShape::NeswResize,
+    }
+}
+
+/// Resolve the pointer cursor: CSD resize bands take priority (when
+/// active), then the topmost (last pushed) widget/overlay hit rect,
+/// else the default arrow.
+fn resolve_cursor(
+    x: f64,
+    y: f64,
+    rects: &[(Rect, CursorKind)],
+    edge: Option<CursorShape>,
+) -> CursorShape {
+    if let Some(e) = edge {
+        return e;
+    }
+    rects
+        .iter()
+        .rev()
+        .find(|(r, _)| r.contains(x, y))
+        .map(|(_, k)| cursor_shape_from_kind(*k))
+        .unwrap_or(CursorShape::Arrow)
+}
+
+/// Xcursor theme names (fallback chain) for a logical cursor shape.
+fn cursor_shape_names(shape: CursorShape) -> &'static [&'static str] {
+    match shape {
+        CursorShape::Arrow => &["left_ptr", "default"],
+        CursorShape::Text => &["xterm", "text", "ibeam"],
+        CursorShape::Pointer => &["pointer", "hand2", "hand1", "pointing_hand"],
+        CursorShape::Crosshair => &["crosshair", "tcross"],
+        CursorShape::Move => &["move", "fleur", "all-scroll"],
+        CursorShape::Grab => &["grab", "openhand", "hand1"],
+        CursorShape::Grabbing => &["grabbing", "closedhand", "fleur"],
+        CursorShape::ZoomIn => &["zoom-in", "magnifier"],
+        CursorShape::ZoomOut => &["zoom-out", "magnifier"],
+        CursorShape::EwResize => &["ew-resize", "col-resize", "sb_h_double_arrow"],
+        CursorShape::NsResize => &["ns-resize", "row-resize", "sb_v_double_arrow"],
+        CursorShape::NwseResize => &["nwse-resize", "fd_diagonal_resize", "size_fdiag"],
+        CursorShape::NeswResize => &["nesw-resize", "bd_diagonal_resize", "size_bdiag"],
     }
 }
 
@@ -137,6 +198,8 @@ pub struct App {
     keyboard: Option<Kbd>,
     keyboard_proxy: Option<wl_keyboard::WlKeyboard>,
     pointer_proxy: Option<wl_pointer::WlPointer>,
+    /// Pointer currently inside our surface (last event Enter/Leave).
+    pointer_inside: bool,
     data_manager: Option<wl_data_device_manager::WlDataDeviceManager>,
     data_device: Option<wl_data_device::WlDataDevice>,
     data_source: Option<wl_data_source::WlDataSource>,
@@ -276,6 +339,7 @@ impl App {
             keyboard: None,
             keyboard_proxy: None,
             pointer_proxy: None,
+            pointer_inside: false,
             data_manager: None,
             data_device: None,
             data_source: None,
@@ -561,6 +625,15 @@ impl App {
         );
         surface.commit();
         self.pending_redraw = false;
+        // Layout/cursor hit-rects may have changed this frame (dialog
+        // opened, combo overlay, tool switch) under a stationary
+        // pointer: refresh the shape without waiting for motion.
+        if self.pointer_inside {
+            if let (Some(ptr), Some(conn)) = (self.pointer_proxy.clone(), self.conn_stored.clone())
+            {
+                self.update_pointer_cursor(&ptr, &conn, qh, false);
+            }
+        }
         true
     }
 
@@ -888,9 +961,11 @@ impl App {
         force: bool,
     ) {
         let (x, y) = self.ui.pointer;
-        let in_text = self.ui.text_rects.iter().any(|r| r.contains(x, y));
-        let in_link = self.ui.click_rects.iter().any(|r| r.contains(x, y));
-        let edge = if self.csd_active {
+        // CSD frame resize bands apply unless a modal dialog blocks
+        // resizing; otherwise the topmost widget/overlay cursor rect
+        // (dialog default covers the whole window, combo/menu lists
+        // are pushed after the canvas) decides.
+        let edge = if self.csd_active && self.dialog.is_none() {
             csd_edge_shape(
                 x,
                 y,
@@ -901,18 +976,7 @@ impl App {
         } else {
             None
         };
-        let in_canvas = self.canvas_rect.contains(x, y);
-        let desired = if let Some(s) = edge {
-            s
-        } else if in_text {
-            CursorShape::Text
-        } else if in_link {
-            CursorShape::Pointer
-        } else if in_canvas {
-            CursorShape::Crosshair
-        } else {
-            CursorShape::Arrow
-        };
+        let desired = resolve_cursor(x, y, &self.ui.cursor_rects, edge);
         if self.cursor_shape_manager.is_some() {
             let pos = self
                 .cursor_devices
@@ -931,6 +995,11 @@ impl App {
                     CursorShape::Text => CursorShapeEnum::Text,
                     CursorShape::Pointer => CursorShapeEnum::Pointer,
                     CursorShape::Crosshair => CursorShapeEnum::Crosshair,
+                    CursorShape::Move => CursorShapeEnum::Move,
+                    CursorShape::Grab => CursorShapeEnum::Grab,
+                    CursorShape::Grabbing => CursorShapeEnum::Grabbing,
+                    CursorShape::ZoomIn => CursorShapeEnum::ZoomIn,
+                    CursorShape::ZoomOut => CursorShapeEnum::ZoomOut,
                     CursorShape::EwResize => CursorShapeEnum::EwResize,
                     CursorShape::NsResize => CursorShapeEnum::NsResize,
                     CursorShape::NwseResize => CursorShapeEnum::NwseResize,
@@ -957,20 +1026,14 @@ impl App {
         let Some(theme) = self.cursor_theme.as_mut() else {
             return;
         };
-        let name = match desired {
-            CursorShape::Arrow => "left_ptr",
-            CursorShape::Text => "xterm",
-            CursorShape::Pointer => "pointer",
-            CursorShape::Crosshair => "crosshair",
-            CursorShape::EwResize => "ew-resize",
-            CursorShape::NsResize => "ns-resize",
-            CursorShape::NwseResize => "nwse-resize",
-            CursorShape::NeswResize => "nesw-resize",
-        };
-        let mut grabbed = theme.get_cursor(name).map(|c| {
-            let img = &c[0];
-            (img.clone(), img.hotspot())
-        });
+        let mut grabbed = None;
+        for name in cursor_shape_names(desired) {
+            if let Some(c) = theme.get_cursor(name) {
+                let img = &c[0];
+                grabbed = Some((img.clone(), img.hotspot()));
+                break;
+            }
+        }
         if grabbed.is_none() {
             grabbed = theme.get_cursor("left_ptr").map(|c| {
                 let img = &c[0];
@@ -1509,9 +1572,13 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             } => {
                 state.serial = serial;
                 state.last_enter_serial = serial;
+                state.pointer_inside = true;
                 state.ui.on_move(surface_x, surface_y);
                 state.note_pointer_enter(pointer, qh, serial);
                 state.update_pointer_cursor(pointer, conn, qh, true);
+            }
+            wl_pointer::Event::Leave { .. } => {
+                state.pointer_inside = false;
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1908,6 +1975,71 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn csd_edge_cursors_cover_edges_and_corners() {
+        let (w, h) = (200.0, 100.0);
+        assert_eq!(
+            csd_edge_shape(2.0, 2.0, w, h, false),
+            Some(CursorShape::NwseResize)
+        );
+        assert_eq!(
+            csd_edge_shape(198.0, 2.0, w, h, false),
+            Some(CursorShape::NeswResize)
+        );
+        assert_eq!(
+            csd_edge_shape(2.0, 98.0, w, h, false),
+            Some(CursorShape::NeswResize)
+        );
+        assert_eq!(
+            csd_edge_shape(198.0, 98.0, w, h, false),
+            Some(CursorShape::NwseResize),
+            "bottom-right corner is a NWSE diagonal"
+        );
+        assert_eq!(
+            csd_edge_shape(2.0, 50.0, w, h, false),
+            Some(CursorShape::EwResize)
+        );
+        assert_eq!(
+            csd_edge_shape(198.0, 50.0, w, h, false),
+            Some(CursorShape::EwResize)
+        );
+        assert_eq!(
+            csd_edge_shape(100.0, 2.0, w, h, false),
+            Some(CursorShape::NsResize)
+        );
+        assert_eq!(
+            csd_edge_shape(100.0, 98.0, w, h, false),
+            Some(CursorShape::NsResize)
+        );
+        assert_eq!(csd_edge_shape(100.0, 50.0, w, h, false), None);
+        assert_eq!(
+            csd_edge_shape(2.0, 2.0, w, h, true),
+            None,
+            "no edges when maximized"
+        );
+    }
+
+    #[test]
+    fn resolve_cursor_uses_topmost_rect_and_edge_priority() {
+        let rects = vec![
+            (Rect::new(0.0, 0.0, 100.0, 100.0), CursorKind::Crosshair),
+            (Rect::new(10.0, 10.0, 40.0, 40.0), CursorKind::Text),
+            (Rect::new(20.0, 20.0, 40.0, 40.0), CursorKind::Pointer),
+            (Rect::new(0.0, 0.0, 100.0, 100.0), CursorKind::Default),
+            (Rect::new(15.0, 15.0, 20.0, 20.0), CursorKind::Text),
+        ];
+        // Later/last-pushed rect wins over earlier overlapping ones.
+        assert_eq!(resolve_cursor(16.0, 16.0, &rects, None), CursorShape::Text);
+        assert_eq!(resolve_cursor(30.0, 30.0, &rects, None), CursorShape::Text);
+        assert_eq!(resolve_cursor(80.0, 80.0, &rects, None), CursorShape::Arrow);
+        assert_eq!(resolve_cursor(5.0, 5.0, &[], None), CursorShape::Arrow);
+        // CSD edge bands override widget cursors when active.
+        assert_eq!(
+            resolve_cursor(16.0, 16.0, &rects, Some(CursorShape::NwseResize)),
+            CursorShape::NwseResize
+        );
+    }
 
     #[test]
     fn own_cache_usable_survives_republish() {

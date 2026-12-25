@@ -92,6 +92,21 @@ scaled-CTM stroke, which distorted thickness).
   `bench_4k_move`, `bench_4k_ui_and_ops` (ignored tests).
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
+- Cursors: `waygui::UiState::cursor_rects` collects `(Rect, CursorKind)`
+  in draw order; waypaint's `resolve_cursor` picks the last (topmost)
+  matching rect, with CSD resize bands (8px, dialog-suppressed)
+  taking priority; bottom-right corner is NWSE. Text fields/combos'
+  text side register Text; buttons, checkboxes, combos, menu titles,
+  enabled menu items, tools/layers/history rows, palette/swatches,
+  titlebar buttons and splitter handles register Pointer; dialogs
+  push Default over the whole window (so the canvas crosshair never
+  leaks through), menus/combos push Default panels + Pointer items
+  after the canvas. Canvas tools: Crosshair for paint/select/picker/
+  shapes, Move for Move Layer, ZoomIn/ZoomOut for Zoom (Alt =
+  ZoomOut), Grabbing during pan/Move-Layer drags; color-picker
+  wheel/triangle is Crosshair. Cursor is refreshed after redraw too
+  (layout changes under a stationary pointer). `text_rects`/
+  `click_rects` stay populated for sibling apps' older cursor code.
 - New Image dialog: when the clipboard holds an image, Width/Height
   default to its shadow-trimmed visible size (so a following paste
   fits with no overflow prompt); a Preset dropdown offers standard
