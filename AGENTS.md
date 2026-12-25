@@ -51,17 +51,26 @@ release. Shapes/select preview in the frontend, commit at release.
   coords and grows bounds on demand (`ensure_active_bounds`),
   and Move Layer drags the offset (no raster resampling).
 - Perf (4K canvases): cairo surfaces are cached (composite at
-  full res, layers as 44x27 thumbnails). Strokes/shapes/clear
-  mark only the changed region (`mark_region_dirty`); the next
-  frame rewrites just that region of the active thumbnail +
-  composite instead of reconverting every layer (268ms -> ~6ms
-  per motion frame at 3840x2160; bench: `bench_4k_stroke`
-  ignored test). Full rebuilds happen only on structural
-  changes (open/undo/crop/resize/layers) via `mark_canvas_dirty`.
-  Move Layer drags paint cached below+active surfaces directly
-  (offset commits on release; ~6ms/frame at 4K). History
-  snapshots are byte-capped (256MB total) in core -- a count-only
-  cap retained >2GB on 4K multi-layer docs.
+  full res, layers as 44x27 thumbnails). `draw_canvas` processes
+  pointer input *before* `ensure_surfaces`, so a stroke/clear/
+  visibility frame paints its result immediately and drags do a
+  single repaint per event. Strokes/shapes/clear/fill/visibility
+  mark only the changed region (`mark_region_dirty`); the
+  region compositor rewrites those rows of the composite directly
+  (row-sliced, premultiplied straight into the cairo surface) plus
+  the active thumbnail (~3ms motion frames at 4K now; 64px brush
+  ~2.4ms; full 1080p frame ~2ms, 4K ~12-14ms). The canvas
+  checkerboard is a cached 20x20 tiled cairo pattern, not per-cell
+  rectangles. Full rebuilds only on structural changes (open/
+  undo/crop/resize/layers) via `mark_canvas_dirty`. Move Layer
+  drags paint cached below+active surfaces directly (offset
+  commits on release; opacity-scaled preview). Widgets that fire
+  during a frame set `UiState::changed` on a one-follow-up
+  repaint. History snapshots are byte-capped (256MB total) in
+  core -- a count-only cap retained >2GB on 4K multi-layer docs;
+  once trimmed the history base is labelled as such. Benches:
+  `bench_4k_stroke`, `bench_4k_move`, `bench_4k_ui_and_ops`
+  (ignored tests).
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 

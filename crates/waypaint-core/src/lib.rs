@@ -68,15 +68,31 @@ pub struct Raster {
 
 impl Raster {
     pub fn new(w: u32, h: u32, fill: Color) -> Self {
-        let mut px = vec![0u8; (w as usize) * (h as usize) * 4];
-        for p in px.chunks_exact_mut(4) {
-            p.copy_from_slice(&fill);
+        let n = (w as usize) * (h as usize) * 4;
+        let mut px = vec![0u8; n];
+        let row_bytes = w as usize * 4;
+        if row_bytes > 0 && h > 0 {
+            // Fill one row then memcpy the rest (much faster than a
+            // per-pixel loop on large rasters).
+            for p in px[..row_bytes].chunks_exact_mut(4) {
+                p.copy_from_slice(&fill);
+            }
+            for y in 1..h as usize {
+                px.copy_within(0..row_bytes, y * row_bytes);
+            }
         }
         Self { w, h, px }
     }
 
     pub fn transparent(w: u32, h: u32) -> Self {
-        Self::new(w, h, TRANSPARENT)
+        // Don't call `new` with TRANSPARENT: `vec![0u8; n]` is
+        // already transparent, no need to rewrite every zero.
+        let n = (w as usize) * (h as usize) * 4;
+        Self {
+            w,
+            h,
+            px: vec![0u8; n],
+        }
     }
 
     fn idx(&self, x: i32, y: i32) -> Option<usize> {
@@ -99,7 +115,16 @@ impl Raster {
 
     /// Source-over blend of `src` onto the pixel at (x, y).
     pub fn blend(&mut self, x: i32, y: i32, src: Color) {
+        if src[3] == 0 {
+            return;
+        }
         let Some(i) = self.idx(x, y) else { return };
+        if src[3] == 255 {
+            // Opaque source-over is a straight replace: skip the
+            // float blend. This is the common brush case.
+            self.px[i..i + 4].copy_from_slice(&src);
+            return;
+        }
         let d = [self.px[i], self.px[i + 1], self.px[i + 2], self.px[i + 3]];
         let out = blend_over(d, src);
         self.px[i..i + 4].copy_from_slice(&out);
@@ -158,6 +183,16 @@ impl Raster {
             let dstart = dy * dw + dx0 as usize * 4;
             let drow = &mut self.px[dstart..dstart + cols * 4];
             let srow = &src.px[sy * sw + sx0 * 4..sy * sw + (sx0 + cols) * 4];
+            // Row fast paths: fully opaque source rows (the opaque
+            // screenshot/layer common case) are a single memcpy;
+            // fully transparent rows are skipped.
+            if srow.chunks_exact(4).all(|s| s[3] == 255) {
+                drow.copy_from_slice(srow);
+                continue;
+            }
+            if srow.chunks_exact(4).all(|s| s[3] == 0) {
+                continue;
+            }
             for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
                 let sa = s[3];
                 if sa == 0 {
@@ -343,6 +378,9 @@ pub struct Document {
     pub dirty: bool,
     undo_stack: Vec<(String, Snapshot)>,
     redo_stack: Vec<(String, Snapshot)>,
+    /// True once a cap dropped the oldest undo snapshot: the shown
+    /// base entry is no longer the freshly opened image.
+    history_base_lost: bool,
 }
 
 impl Document {
@@ -362,14 +400,30 @@ impl Document {
             dirty: false,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
+            history_base_lost: false,
         }
     }
 
     pub fn from_raster(raster: Raster, path: Option<PathBuf>) -> Self {
-        let mut doc = Self::new(raster.w.max(1), raster.h.max(1), None);
-        doc.layers[0].raster = raster;
-        doc.path = path;
-        doc
+        let (w, h) = (raster.w.max(1), raster.h.max(1));
+        Self {
+            w,
+            h,
+            layers: vec![Layer {
+                name: "Layer 1".to_string(),
+                visible: true,
+                opacity: 1.0,
+                raster,
+                ox: 0,
+                oy: 0,
+            }],
+            active: 0,
+            path,
+            dirty: false,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            history_base_lost: false,
+        }
     }
 
     pub fn active_layer(&self) -> &Layer {
@@ -418,9 +472,11 @@ impl Document {
     fn trim_history(&mut self) {
         while self.undo_stack.len() > 1 && self.history_bytes() > HISTORY_CAP_BYTES {
             self.undo_stack.remove(0);
+            self.history_base_lost = true;
         }
         while self.undo_stack.len() > HISTORY_CAP {
             self.undo_stack.remove(0);
+            self.history_base_lost = true;
         }
         while self.redo_stack.len() > 1
             && self
@@ -472,7 +528,12 @@ impl Document {
     /// History entries for display plus the current index into them:
     /// entry 0 is the freshly opened/new image, then each edit.
     pub fn history_entries(&self) -> (Vec<String>, usize) {
-        let mut labels = vec!["New / Open Image".to_string()];
+        let base = if self.history_base_lost {
+            "Earlier state (history trimmed)"
+        } else {
+            "New / Open Image"
+        };
+        let mut labels = vec![base.to_string()];
         labels.extend(self.undo_stack.iter().map(|(l, _)| l.clone()));
         // Redo stack top is the *next* edit; display in edit order.
         for (l, _) in self.redo_stack.iter().rev() {
@@ -584,10 +645,18 @@ impl Document {
     /// the caller, possibly overflowing the canvas). Returns the
     /// new layer index (now active).
     pub fn paste_at(&mut self, raster: Raster, ox: i32, oy: i32, name: &str) -> usize {
-        let mut layer = Layer::new(name, raster.w, raster.h);
-        layer.raster = raster;
-        layer.ox = ox;
-        layer.oy = oy;
+        // Build the layer straight from the pasted raster: going
+        // through Layer::new would allocate and zero a second
+        // canvas-sized transparent raster (33MB at 4K) just to
+        // replace it on the next line.
+        let layer = Layer {
+            name: name.to_string(),
+            visible: true,
+            opacity: 1.0,
+            raster,
+            ox,
+            oy,
+        };
         self.layers.push(layer);
         self.active = self.layers.len() - 1;
         self.active
@@ -659,10 +728,10 @@ impl Document {
         if self.active == 0 || self.layers.len() < 2 {
             return;
         }
-        let top = self.layers[self.active].clone();
-        if top.visible {
-            let bi = self.active - 1;
-            let (brect, trect) = (self.layers[bi].canvas_rect(), top.canvas_rect());
+        let ai = self.active;
+        let bi = ai - 1;
+        if self.layers[ai].visible {
+            let (brect, trect) = (self.layers[bi].canvas_rect(), self.layers[ai].canvas_rect());
             let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
             let (ux1, uy1) = (
                 brect.right().max(trect.right()),
@@ -673,18 +742,26 @@ impl Document {
                 let below = &self.layers[bi];
                 grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
             }
-            let mut scaled = top.raster.clone();
-            if top.opacity < 1.0 {
-                scale_alpha(&mut scaled, top.opacity);
+            // Borrow the top raster directly at full opacity; only a
+            // translucent top layer needs a scaled copy (the old code
+            // cloned it unconditionally, doubling 4K merge memory).
+            let opacity = self.layers[ai].opacity;
+            if opacity >= 1.0 {
+                let top = &self.layers[ai];
+                grown.paste_over(&top.raster, top.ox - ux0, top.oy - uy0);
+            } else {
+                let mut scaled = self.layers[ai].raster.clone();
+                scale_alpha(&mut scaled, opacity);
+                let top = &self.layers[ai];
+                grown.paste_over(&scaled, top.ox - ux0, top.oy - uy0);
             }
-            grown.paste_over(&scaled, top.ox - ux0, top.oy - uy0);
             let below = &mut self.layers[bi];
             below.raster = grown;
             below.ox = ux0;
             below.oy = uy0;
         }
-        self.layers.remove(self.active);
-        self.active -= 1;
+        self.layers.remove(ai);
+        self.active = bi;
     }
 
     /// Visible layers composited bottom-to-top.
@@ -711,9 +788,35 @@ impl Document {
         out
     }
 
-    /// Color the user sees at (x, y) (eyedropper).
+    /// Color the user sees at (x, y) (eyedropper). Computes just
+    /// that pixel over the visible layers instead of allocating and
+    /// compositing the whole canvas (33MB at 4K per pick).
     pub fn pick(&self, x: i32, y: i32) -> Option<Color> {
-        self.composite().get(x, y)
+        if x < 0 || y < 0 || x as u32 >= self.w || y as u32 >= self.h {
+            return None;
+        }
+        let mut acc = TRANSPARENT;
+        for layer in &self.layers {
+            if !layer.visible {
+                continue;
+            }
+            let lx = x - layer.ox;
+            let ly = y - layer.oy;
+            if lx < 0 || ly < 0 || lx as u32 >= layer.raster.w || ly as u32 >= layer.raster.h {
+                continue;
+            }
+            let idx = (ly as usize * layer.raster.w as usize + lx as usize) * 4;
+            let c = &layer.raster.px[idx..idx + 4];
+            let a = if layer.opacity >= 1.0 {
+                c[3]
+            } else {
+                (c[3] as f64 * layer.opacity).round() as u8
+            };
+            if a > 0 {
+                acc = blend_over(acc, [c[0], c[1], c[2], a]);
+            }
+        }
+        Some(acc)
     }
 }
 
@@ -763,7 +866,8 @@ pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
     (trimmed, x0 as i32, y0 as i32)
 }
 
-fn scale_alpha(r: &mut Raster, factor: f64) {
+/// Scale every pixel's alpha by `factor` (0..=1), rounding.
+pub fn scale_alpha(r: &mut Raster, factor: f64) {
     let f = factor.clamp(0.0, 1.0);
     for p in r.px.chunks_exact_mut(4) {
         p[3] = (p[3] as f64 * f).round() as u8;
@@ -771,34 +875,44 @@ fn scale_alpha(r: &mut Raster, factor: f64) {
 }
 
 fn flip_h(r: &mut Raster) {
-    for y in 0..r.h {
-        for x in 0..r.w / 2 {
-            let a = ((y * r.w + x) * 4) as usize;
-            let b = ((y * r.w + (r.w - 1 - x)) * 4) as usize;
+    let row_bytes = r.w as usize * 4;
+    let w = r.w as usize;
+    for y in 0..r.h as usize {
+        let row = &mut r.px[y * row_bytes..(y + 1) * row_bytes];
+        for x in 0..w / 2 {
+            let a = x * 4;
+            let b = (w - 1 - x) * 4;
             for i in 0..4 {
-                r.px.swap(a + i, b + i);
+                row.swap(a + i, b + i);
             }
         }
     }
 }
 
 fn flip_v(r: &mut Raster) {
-    let row = (r.w * 4) as usize;
-    for y in 0..r.h / 2 {
-        let y = y as usize;
-        for i in 0..row {
-            r.px.swap(y * row + i, (r.h as usize - 1 - y) * row + i);
-        }
+    let row_bytes = r.w as usize * 4;
+    let h = r.h as usize;
+    for y in 0..h / 2 {
+        let split = (h - 1 - y) * row_bytes;
+        let (top, bottom) = r.px.split_at_mut(split);
+        let a = &mut top[y * row_bytes..(y + 1) * row_bytes];
+        let b = &mut bottom[..row_bytes];
+        a.swap_with_slice(b);
     }
 }
 
 fn rotate_cw(r: &Raster) -> Raster {
+    let (w, h) = (r.w as usize, r.h as usize);
     let mut out = Raster::transparent(r.h, r.w);
-    for y in 0..r.h as i32 {
-        for x in 0..r.w as i32 {
-            if let Some(c) = r.get(x, y) {
-                out.set(r.h as i32 - 1 - y, x, c);
-            }
+    let src_stride = w * 4;
+    let dst_stride = h * 4;
+    for y in 0..h {
+        let srow = &r.px[y * src_stride..(y + 1) * src_stride];
+        let dx = h - 1 - y;
+        for x in 0..w {
+            let di = x * dst_stride + dx * 4;
+            let si = x * 4;
+            out.px[di..di + 4].copy_from_slice(&srow[si..si + 4]);
         }
     }
     out
@@ -808,16 +922,40 @@ fn rotate_cw(r: &Raster) -> Raster {
 
 /// Round brush dab of diameter `size` (>=1) centred at (cx, cy).
 pub fn stamp(r: &mut Raster, cx: i32, cy: i32, size: u32, color: Color) {
+    if color[3] == 0 {
+        return;
+    }
     let size = size.max(1) as i32;
     let r0 = size / 2;
     let rad = size as f64 / 2.0;
-    for y in cy - r0..=cy - r0 + size - 1 {
-        for x in cx - r0..=cx - r0 + size - 1 {
+    let rad2 = rad * rad;
+    // Clip the square to the raster once instead of bounds-checking
+    // every pixel of every dab (big brushes stamp thousands of px).
+    let x0 = (cx - r0).max(0);
+    let y0 = (cy - r0).max(0);
+    let x1 = (cx - r0 + size - 1).min(r.w as i32 - 1);
+    let y1 = (cy - r0 + size - 1).min(r.h as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let opaque = color[3] == 255;
+    let lw = r.w as usize;
+    for y in y0..=y1 {
+        let dy = y as f64 - cy as f64 + 0.5;
+        let dy2 = dy * dy;
+        let row = y as usize * lw;
+        for x in x0..=x1 {
             let dx = x as f64 - cx as f64 + 0.5;
-            let dy = y as f64 - cy as f64 + 0.5;
             // size 1-2: fill the whole block; larger: round dab.
-            if size <= 2 || dx * dx + dy * dy <= rad * rad {
-                r.blend(x, y, color);
+            if size <= 2 || dx * dx + dy2 <= rad2 {
+                let i = (row + x as usize) * 4;
+                if opaque {
+                    r.px[i..i + 4].copy_from_slice(&color);
+                } else {
+                    let d = [r.px[i], r.px[i + 1], r.px[i + 2], r.px[i + 3]];
+                    let out = blend_over(d, color);
+                    r.px[i..i + 4].copy_from_slice(&out);
+                }
             }
         }
     }
@@ -825,15 +963,37 @@ pub fn stamp(r: &mut Raster, cx: i32, cy: i32, size: u32, color: Color) {
 
 /// Eraser dab (destination-out) of diameter `size`.
 pub fn stamp_erase(r: &mut Raster, cx: i32, cy: i32, size: u32, strength: u8) {
+    if strength == 0 {
+        return;
+    }
     let size = size.max(1) as i32;
     let r0 = size / 2;
     let rad = size as f64 / 2.0;
-    for y in cy - r0..=cy - r0 + size - 1 {
-        for x in cx - r0..=cx - r0 + size - 1 {
+    let rad2 = rad * rad;
+    let x0 = (cx - r0).max(0);
+    let y0 = (cy - r0).max(0);
+    let x1 = (cx - r0 + size - 1).min(r.w as i32 - 1);
+    let y1 = (cy - r0 + size - 1).min(r.h as i32 - 1);
+    if x1 < x0 || y1 < y0 {
+        return;
+    }
+    let lw = r.w as usize;
+    let keep = 255 - strength as u32;
+    for y in y0..=y1 {
+        let dy = y as f64 - cy as f64 + 0.5;
+        let dy2 = dy * dy;
+        let row = y as usize * lw;
+        for x in x0..=x1 {
             let dx = x as f64 - cx as f64 + 0.5;
-            let dy = y as f64 - cy as f64 + 0.5;
-            if size <= 2 || dx * dx + dy * dy <= rad * rad {
-                r.erase(x, y, strength);
+            if size <= 2 || dx * dx + dy2 <= rad2 {
+                let i = (row + x as usize) * 4;
+                let a = r.px[i + 3] as u32 * keep / 255;
+                r.px[i + 3] = a as u8;
+                if a == 0 {
+                    r.px[i] = 0;
+                    r.px[i + 1] = 0;
+                    r.px[i + 2] = 0;
+                }
             }
         }
     }
@@ -1529,6 +1689,76 @@ mod tests {
             random_op(&mut doc, &mut rng);
             assert_doc_invariants(&doc);
         }
+    }
+
+    #[test]
+    fn pick_matches_composite_pixel_with_offsets_and_opacity() {
+        let mut doc = doc_with(20, 16);
+        doc.active_layer_mut().raster = Raster::new(20, 16, [10, 20, 30, 255]);
+        let mut top = Layer::new("Top", 10, 8);
+        top.raster = Raster::transparent(10, 8);
+        top.raster.set(2, 3, [255, 0, 0, 255]);
+        top.raster.set(4, 4, [0, 255, 0, 128]);
+        top.ox = -3;
+        top.oy = 5;
+        top.opacity = 0.5;
+        doc.layers.push(top);
+        let flat = doc.composite();
+        for y in 0..16 {
+            for x in 0..20 {
+                assert_eq!(
+                    doc.pick(x, y),
+                    flat.get(x, y),
+                    "pick mismatch at ({x}, {y})"
+                );
+            }
+        }
+        assert_eq!(doc.pick(-1, 0), None);
+        assert_eq!(doc.pick(20, 0), None);
+        assert_eq!(doc.pick(0, 16), None);
+    }
+
+    #[test]
+    fn stamp_and_erase_clip_to_raster_bounds() {
+        let mut r = Raster::transparent(8, 8);
+        stamp(&mut r, -1, -1, 5, [255, 0, 0, 255]);
+        assert_eq!(r.get(0, 0), Some([255, 0, 0, 255]));
+        assert_eq!(r.get(4, 4), Some(TRANSPARENT));
+        stamp(&mut r, 7, 7, 4, [0, 255, 0, 255]);
+        assert_eq!(r.get(7, 7), Some([0, 255, 0, 255]));
+        stamp_erase(&mut r, 7, 7, 4, 255);
+        assert_eq!(r.get(7, 7), Some(TRANSPARENT));
+        // Semi-transparent stamp blends once per dab.
+        let mut s = Raster::new(3, 3, WHITE);
+        stamp(&mut s, 1, 1, 1, [255, 0, 0, 128]);
+        assert_eq!(s.get(1, 1), Some(blend_over(WHITE, [255, 0, 0, 128])));
+    }
+
+    #[test]
+    fn history_trim_marks_base_as_lost() {
+        let mut doc = doc_with(4, 4);
+        for i in 0..(HISTORY_CAP + 6) {
+            doc.push_history(format!("Edit {i}"));
+            doc.active_layer_mut()
+                .raster
+                .set(0, 0, [i as u8, 0, 0, 255]);
+        }
+        let (labels, cur) = doc.history_entries();
+        assert_eq!(doc.undo_stack.len(), HISTORY_CAP);
+        assert_eq!(cur, HISTORY_CAP);
+        assert_eq!(labels.len(), HISTORY_CAP + 1);
+        assert_ne!(
+            labels[0], "New / Open Image",
+            "base label must not claim the original image once trimmed"
+        );
+        // Undoing all retained history lands on the oldest retained
+        // snapshot, which is still labelled as an earlier state.
+        while doc.can_undo() {
+            doc.undo();
+        }
+        let (labels, cur) = doc.history_entries();
+        assert_eq!(cur, 0);
+        assert_ne!(labels[0], "New / Open Image");
     }
 
     #[test]

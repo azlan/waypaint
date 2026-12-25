@@ -188,6 +188,10 @@ pub struct UiState {
     /// While true, widgets under a modal overlay (dialog) ignore
     /// presses. The overlay itself turns it off while drawing.
     pub modal: bool,
+    /// Set by widgets when an interaction fired (click/selection/edit):
+    /// callers can derive "needs one more repaint" from it. Reset by
+    /// `Ui::begin_frame`, so read it after the frame's UI pass.
+    pub changed: bool,
     pub palette: Palette,
     /// Editor font family override (empty = "Monospace").
     pub font_family: String,
@@ -388,6 +392,7 @@ impl<'a> Ui<'a> {
         self.st.press_claimed = false;
         self.st.press_double = false;
         self.st.claim_priority = false;
+        self.st.changed = false;
     }
 
     pub fn end_frame(&mut self) {
@@ -749,6 +754,7 @@ impl<'a> Ui<'a> {
         self.claim_press(id, r);
         if self.released_inside(id, r) {
             self.st.active = None;
+            self.st.changed = true;
             return true;
         }
         false
@@ -761,6 +767,7 @@ impl<'a> Ui<'a> {
         let hit = self.claim_press(id, r);
         if hit {
             self.st.active = None;
+            self.st.changed = true;
         }
         hit
     }
@@ -874,6 +881,7 @@ impl<'a> Ui<'a> {
         if enabled && self.released_inside(id, r) {
             self.st.active = None;
             self.st.focus = None;
+            self.st.changed = true;
             return true;
         }
         false
@@ -908,6 +916,7 @@ impl<'a> Ui<'a> {
         );
         if self.released_inside(id, r) {
             self.st.active = None;
+            self.st.changed = true;
             return true;
         }
         false
@@ -956,6 +965,7 @@ impl<'a> Ui<'a> {
         if clicked {
             *value = !*value;
             self.st.active = None;
+            self.st.changed = true;
         }
         clicked
     }
@@ -994,6 +1004,7 @@ impl<'a> Ui<'a> {
         let clicked = self.released_inside(id, r);
         if clicked {
             self.st.active = None;
+            self.st.changed = true;
         }
         clicked
     }
@@ -1034,6 +1045,7 @@ impl<'a> Ui<'a> {
             self.claim_press(id, r);
             if self.st.active.as_deref() == Some(id) {
                 self.st.focus = Some(id.to_string());
+                self.st.changed = true;
                 // Click-to-position: cursor at the char boundary
                 // nearest the press X (accounting for scroll dx).
                 // Computed before borrowing the field state.
@@ -1095,6 +1107,7 @@ impl<'a> Ui<'a> {
         }
 
         let mut outcome = FieldOutcome::None;
+        let mut edited = false;
         if focused && !self.st.modal {
             // A field under a modal dialog must not eat its keys (the
             // find bar stays focused while About/Message dialogs open).
@@ -1129,10 +1142,14 @@ impl<'a> Ui<'a> {
                 st.cursor = lo + text.len();
                 st.anchor = None;
                 outcome = FieldOutcome::Changed;
+                edited = true;
             }
             let mut keys: Vec<KeyEv> = Vec::new();
             while let Some(k) = self.st.keys.pop_front() {
                 keys.push(k);
+            }
+            if !keys.is_empty() {
+                edited = true;
             }
             let mut clip_out: Option<String> = None;
             let mut paste_req = false;
@@ -1270,6 +1287,9 @@ impl<'a> Ui<'a> {
                 self.st.submitted = Some(id.to_string());
             }
         }
+        if edited || !matches!(outcome, FieldOutcome::None) {
+            self.st.changed = true;
+        }
 
         // draw text with horizontal scrolling to keep cursor visible
         let avail = (r.w - 10.0).max(10.0);
@@ -1398,6 +1418,7 @@ impl<'a> Ui<'a> {
         if self.released_inside(id, r) {
             self.st.active = None;
             self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
+            self.st.changed = true;
         }
         if self.st.open_combo.as_deref() == Some(id) {
             self.st.combo_overlay =
@@ -1467,6 +1488,7 @@ impl<'a> Ui<'a> {
         if self.released_inside(&arrow_id, btn_r) {
             self.st.active = None;
             self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
+            self.st.changed = true;
         }
         if self.st.open_combo.as_deref() == Some(id) {
             self.st.combo_overlay = Some((id.to_string(), r, options.to_vec(), value.clone()));
@@ -1539,6 +1561,7 @@ impl<'a> Ui<'a> {
         chosen.map(|i| {
             self.st.open_combo = None;
             self.st.active = None;
+            self.st.changed = true;
             (id, i)
         })
     }
@@ -1568,6 +1591,7 @@ impl<'a> Ui<'a> {
                 self.st.open_menu = Some(menu.label.to_string());
                 self.st.open_submenu = None;
                 self.st.menu_sel = None;
+                self.st.changed = true;
             }
             self.text(
                 r.x + 8.0,
@@ -1586,6 +1610,7 @@ impl<'a> Ui<'a> {
                         Some(menu.label.to_string())
                     };
                     self.st.open_submenu = None;
+                    self.st.changed = true;
                 }
             }
             cx += tw;
@@ -1617,6 +1642,7 @@ impl<'a> Ui<'a> {
             self.st.open_menu = None;
             self.st.open_submenu = None;
             self.st.menu_sel = None;
+            self.st.changed = true;
         }
         hit
     }
@@ -1968,11 +1994,17 @@ impl<'a> Ui<'a> {
     }
 
     pub fn close_menus(&mut self) {
+        if self.st.open_menu.is_some() || self.st.open_submenu.is_some() {
+            self.st.changed = true;
+        }
         self.st.open_menu = None;
         self.st.open_submenu = None;
     }
 
     pub fn close_combo(&mut self) {
+        if self.st.open_combo.is_some() {
+            self.st.changed = true;
+        }
         self.st.open_combo = None;
     }
 
@@ -2091,6 +2123,26 @@ mod tests {
         ui.begin_frame();
         f(&mut ui);
         ui.end_frame();
+    }
+
+    #[test]
+    fn changed_flag_marks_fired_widgets_and_resets_per_frame() {
+        let mut st = UiState::new();
+        let r = Rect::new(10.0, 10.0, 80.0, 26.0);
+        st.on_press(20.0, 20.0);
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        assert!(!st.changed, "press alone doesn't fire the button");
+        st.on_release(20.0, 20.0);
+        let mut fired = false;
+        frame(&mut st, |ui| fired |= ui.button("b", r, "B", true));
+        assert!(fired);
+        assert!(st.changed, "fired button marks the frame changed");
+        frame(&mut st, |ui| {
+            ui.button("b", r, "B", true);
+        });
+        assert!(!st.changed, "begin_frame resets changed");
     }
 
     #[test]

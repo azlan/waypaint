@@ -220,6 +220,8 @@ pub struct App {
     pub layer_surfaces: Vec<Option<cairo::ImageSurface>>,
     pub surfaces_dirty: bool,
     pub dirty_region: Option<(i32, i32, i32, i32)>,
+    /// Cached canvas checkerboard tile + the theme it was built for.
+    pub checker_surface: Option<(bool, cairo::ImageSurface)>,
     pub layers_scroll: f64,
     pub history_scroll: f64,
     /// History current index last drawn (auto-scroll trigger).
@@ -324,6 +326,7 @@ impl App {
             layer_surfaces: Vec::new(),
             surfaces_dirty: true,
             dirty_region: None,
+            checker_surface: None,
             layers_scroll: 0.0,
             history_scroll: 0.0,
             history_seen: -1,
@@ -728,13 +731,19 @@ impl App {
 
     /// True when Paste would find an image (ours cached, or an
     /// external offer advertising image/*): toolbar enablement
-    /// and the field-focus keyboard exception.
+    /// and the field-focus keyboard exception. Checks the cached
+    /// PNG without cloning it -- the toolbar calls this every frame,
+    /// and cloning a 4K screenshot's PNG there churned MBs per frame.
     pub fn clipboard_has_image(&self) -> bool {
-        self.own_clipboard_image().is_some()
-            || self
-                .data_offer
-                .as_ref()
-                .is_some_and(|(_, mimes, _)| mimes.iter().any(|m| m.starts_with("image/")))
+        let offer_own = self.data_offer.as_ref().map(|(_, _, own)| *own);
+        own_cache_usable(
+            self.own_clipboard,
+            offer_own,
+            !self.clipboard_png.is_empty(),
+        ) || self
+            .data_offer
+            .as_ref()
+            .is_some_and(|(_, mimes, _)| mimes.iter().any(|m| m.starts_with("image/")))
     }
 
     /// Clipboard image bytes (png preferred, then jpeg/bmp/webp).
@@ -1486,9 +1495,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                 ..
             } => {
                 state.ui.on_move(surface_x, surface_y);
-                if state.left_down || state.middle_down {
-                    state.mark_dirty();
-                }
+                // Hover visuals (brush ring, hovered buttons/rows,
+                // status-bar coordinates) depend on the pointer, so
+                // every move needs a repaint.
+                state.mark_dirty();
                 state.update_pointer_cursor(pointer, conn, qh, false);
             }
             wl_pointer::Event::Button {
