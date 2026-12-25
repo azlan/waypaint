@@ -1690,6 +1690,12 @@ impl App {
             let _ = ctx.paint();
             let _ = ctx.restore();
         }
+        // Border + overlays below are clipped to the canvas rect:
+        // a zoomed/panned image larger than the viewport must not
+        // paint its frame over the side panels (drawn earlier).
+        let _ = ui.ctx.save();
+        ui.ctx.rectangle(rect.x, rect.y, rect.w, rect.h);
+        let _ = ui.ctx.clip();
         ui.stroke_rrect(img_rect, 0.0, ui.st.palette.border_strong, 1.0);
 
         // Shape drag preview.
@@ -1728,6 +1734,7 @@ impl App {
             let _ = ctx.stroke();
             let _ = ctx.restore();
         }
+        let _ = ui.ctx.restore();
     }
 
     fn canvas_pointer(&mut self, ui: &mut Ui, rect: Rect) {
@@ -3690,6 +3697,48 @@ mod tests {
         app.zoom = 0.25;
         app.on_key(K_0, true, false, false, "");
         assert_eq!(app.zoom, 0.5);
+    }
+
+    #[test]
+    fn canvas_frame_is_clipped_to_viewport() {
+        // Regression: the image border was stroked unclipped after
+        // the side panels, so a zoomed/panned image larger than
+        // the viewport painted its frame over Tools/Colors.
+        let mut app = test_app();
+        app.doc
+            .active_layer_mut()
+            .raster
+            .set(86, 42, [0, 0, 0, 255]);
+        app.canvas_rect = Rect::new(100.0, 0.0, 300.0, 240.0);
+        app.zoom = 4.0;
+        app.pan = (-50.0, -50.0);
+        let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 400, 300).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            ctx.set_source_rgb(1.0, 1.0, 1.0);
+            let _ = ctx.paint(); // white sentinel background
+            let mut st = UiState::new();
+            let mut ui = Ui::new(&ctx, &mut st);
+            ui.begin_frame();
+            let rect = app.canvas_rect;
+            app.draw_canvas(&mut ui, rect);
+            ui.end_frame();
+        }
+        let stride = surf.stride() as usize;
+        let data = surf.data().unwrap();
+        let px = |x: usize, y: usize| -> [u8; 4] {
+            let off = y * stride + x * 4;
+            [data[off], data[off + 1], data[off + 2], data[off + 3]]
+        };
+        // Left of the canvas (side-panel area): the image's left
+        // frame edge sits at screen x=50 -- pixel must stay white.
+        assert_eq!(
+            px(50, 120),
+            [255, 255, 255, 255],
+            "frame must not paint over the side panel"
+        );
+        // Inside the canvas the black image pixel (86,42) renders.
+        assert_eq!(px(395, 120), [0, 0, 0, 255]);
     }
 
     #[test]
