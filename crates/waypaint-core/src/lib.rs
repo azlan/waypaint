@@ -145,7 +145,7 @@ impl Raster {
         if x < 0 || y < 0 || x as u32 >= self.w || y as u32 >= self.h {
             return None;
         }
-        Some(((y as u32 * self.w + x as u32) * 4) as usize)
+        Some((y as usize * self.w as usize + x as usize) * 4)
     }
 
     pub fn get(&self, x: i32, y: i32) -> Option<Color> {
@@ -245,65 +245,14 @@ impl Raster {
         let sw = src.w as usize * 4;
         let dpx = self.px.as_mut_slice();
         let spx: &[u8] = &src.px;
-        match opacity {
-            None => {
-                for row in 0..(dy1 - dy0) as usize {
-                    let dy = dy0 as usize + row;
-                    let sy = sy0 + row;
-                    let dstart = dy * dw + dx0 as usize * 4;
-                    let drow = &mut dpx[dstart..dstart + cols * 4];
-                    let srow = &spx[sy * sw + sx0 * 4..sy * sw + (sx0 + cols) * 4];
-                    // Row fast paths: fully opaque source rows (the opaque
-                    // screenshot/layer common case) are a single memcpy;
-                    // fully transparent rows are skipped.
-                    if srow.chunks_exact(4).all(|s| s[3] == 255) {
-                        drow.copy_from_slice(srow);
-                        continue;
-                    }
-                    if srow.chunks_exact(4).all(|s| s[3] == 0) {
-                        continue;
-                    }
-                    for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
-                        let sa = s[3];
-                        if sa == 0 {
-                            continue;
-                        }
-                        if sa == 255 || d[3] == 0 {
-                            d.copy_from_slice(s);
-                        } else {
-                            let out = blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], sa]);
-                            d.copy_from_slice(&out);
-                        }
-                    }
-                }
-            }
-            Some(f) => {
-                for row in 0..(dy1 - dy0) as usize {
-                    let dy = dy0 as usize + row;
-                    let sy = sy0 + row;
-                    let dstart = dy * dw + dx0 as usize * 4;
-                    let drow = &mut dpx[dstart..dstart + cols * 4];
-                    let srow = &spx[sy * sw + sx0 * 4..sy * sw + (sx0 + cols) * 4];
-                    if srow.chunks_exact(4).all(|s| s[3] == 0) {
-                        continue;
-                    }
-                    for (d, s) in drow.chunks_exact_mut(4).zip(srow.chunks_exact(4)) {
-                        if s[3] == 0 {
-                            continue;
-                        }
-                        let a = (s[3] as f64 * f).round() as u8;
-                        if a == 0 {
-                            continue;
-                        }
-                        if a == 255 || d[3] == 0 {
-                            d.copy_from_slice(&[s[0], s[1], s[2], a]);
-                        } else {
-                            let out = blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], a]);
-                            d.copy_from_slice(&out);
-                        }
-                    }
-                }
-            }
+        let lut = opacity.map(alpha_lut);
+        for row in 0..(dy1 - dy0) as usize {
+            let dy = dy0 as usize + row;
+            let sy = sy0 + row;
+            let dstart = dy * dw + dx0 as usize * 4;
+            let drow = &mut dpx[dstart..dstart + cols * 4];
+            let srow = &spx[sy * sw + sx0 * 4..sy * sw + (sx0 + cols) * 4];
+            blend_row_lut(drow, srow, lut.as_ref());
         }
     }
 
@@ -400,20 +349,129 @@ impl Raster {
 }
 
 /// Straight-alpha source-over.
+///
+/// Uses exact rational integer math with a precomputed 64-bit
+/// reciprocal table so the per-pixel path is multiply/shift instead
+/// of three float divisions and float round/clamp calls. Values match
+/// the true straight-alpha source-over rounded to nearest (half up).
 pub fn blend_over(dst: Color, src: Color) -> Color {
-    let sa = src[3] as f32 / 255.0;
-    let da = dst[3] as f32 / 255.0;
-    let oa = sa + da * (1.0 - sa);
-    if oa <= 0.0 {
-        return TRANSPARENT;
+    let sa = src[3] as u32;
+    let da = dst[3] as u32;
+    if sa == 0 {
+        return if da == 0 { TRANSPARENT } else { dst };
     }
-    let mut out = [0u8; 4];
+    if sa == 255 || da == 0 {
+        // Over fully transparent dst, source-over yields the source
+        // colour and alpha (no premul/round trip needed).
+        return src;
+    }
+    // oa_num = oa * 255^2 = sa*255 + da*(255-sa), in 1..=65025.
+    let inv = 255 - sa;
+    let oa_num = sa * 255 + da * inv;
+    let out_a = ((oa_num + 127) / 255) as u8;
+    let rec = blend_recip_table()[oa_num as usize];
+    let half = oa_num / 2;
+    // num_c = src_c*(sa*255) + dst_c*(da*(255-sa)); out = num_c / oa_num.
+    let wsrc = sa * 255;
+    let wdst = da * inv;
+    let r =
+        (((src[0] as u32 * wsrc + dst[0] as u32 * wdst + half) as u128 * rec as u128) >> 64) as u8;
+    let g =
+        (((src[1] as u32 * wsrc + dst[1] as u32 * wdst + half) as u128 * rec as u128) >> 64) as u8;
+    let b =
+        (((src[2] as u32 * wsrc + dst[2] as u32 * wdst + half) as u128 * rec as u128) >> 64) as u8;
+    [r, g, b, out_a]
+}
+
+/// Source-over onto an opaque pixel (`dst_a == 255`): output alpha is
+/// 255 and colour is plain integer lerp `src*a + dst*(255-a)` / 255.
+#[inline]
+fn blend_lerp_opaque(d: &mut [u8], src: Color, sa: u32) {
+    let inv = 255 - sa;
     for i in 0..3 {
-        let v = (src[i] as f32 * sa + dst[i] as f32 * da * (1.0 - sa)) / oa;
-        out[i] = v.round().clamp(0.0, 255.0) as u8;
+        let q = src[i] as u32 * sa + d[i] as u32 * inv + 128;
+        d[i] = ((q + (q >> 8)) >> 8) as u8;
     }
-    out[3] = (oa * 255.0).round() as u8;
-    out
+    d[3] = 255;
+}
+
+/// 64-bit reciprocals `ceil(2^64 / d)` for `d` in 1..=65025.
+/// For `0 <= num < 2^32`, `(num * rec[d]) >> 64` equals `floor(num/d)`
+/// exactly (no division instruction in the blend hot loop).
+fn blend_recip_table() -> &'static [u64] {
+    static TABLE: std::sync::LazyLock<Box<[u64]>> = std::sync::LazyLock::new(|| {
+        let mut v = vec![0u64; 65_026];
+        v[1] = u64::MAX;
+        for (d, slot) in v.iter_mut().enumerate().skip(2) {
+            *slot = (u64::MAX / d as u64) + 1;
+        }
+        v.into_boxed_slice()
+    });
+    &TABLE
+}
+
+/// 256-entry source-alpha table for a constant layer opacity factor
+/// (avoids an f64 multiply + round per pixel when compositing a
+/// translucent layer).
+pub fn alpha_lut(factor: f64) -> [u8; 256] {
+    let f = factor.clamp(0.0, 1.0);
+    let mut lut = [0u8; 256];
+    for (i, slot) in lut.iter_mut().enumerate() {
+        *slot = (i as f64 * f).round() as u8;
+    }
+    lut
+}
+
+/// Blend a straight-RGBA source row over a straight-RGBA destination
+/// row, optionally scaling source alpha through a precomputed opacity
+/// `lut` (`None` = layer opacity 1.0). Shared by document compositing
+/// and the frontend's dirty-region surface compositor.
+pub fn blend_row_lut(dst: &mut [u8], src: &[u8], lut: Option<&[u8; 256]>) {
+    debug_assert_eq!(dst.len(), src.len());
+    match lut {
+        None => {
+            // Fast path: fully opaque source row (common for
+            // screenshot/background layers) -> straight memcpy.
+            if src.chunks_exact(4).all(|s| s[3] == 255) {
+                dst.copy_from_slice(src);
+                return;
+            }
+            if src.chunks_exact(4).all(|s| s[3] == 0) {
+                return;
+            }
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                let sa = s[3];
+                if sa == 0 {
+                    continue;
+                }
+                if sa == 255 || d[3] == 0 {
+                    d.copy_from_slice(s);
+                } else if d[3] == 255 {
+                    blend_lerp_opaque(d, [s[0], s[1], s[2], sa], sa as u32);
+                } else {
+                    d.copy_from_slice(&blend_over(
+                        [d[0], d[1], d[2], d[3]],
+                        [s[0], s[1], s[2], sa],
+                    ));
+                }
+            }
+        }
+        Some(lut) => {
+            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
+                let a = lut[s[3] as usize];
+                if a == 0 {
+                    continue;
+                }
+                if a == 255 || d[3] == 0 {
+                    d.copy_from_slice(&[s[0], s[1], s[2], a]);
+                } else if d[3] == 255 {
+                    blend_lerp_opaque(d, [s[0], s[1], s[2], a], a as u32);
+                } else {
+                    d.copy_from_slice(&blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], a]));
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -880,29 +938,60 @@ impl Document {
         let bi = ai - 1;
         if self.layers[ai].visible {
             let (brect, trect) = (self.layers[bi].canvas_rect(), self.layers[ai].canvas_rect());
-            let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
-            let (ux1, uy1) = (
-                brect.right().max(trect.right()),
-                brect.bottom().max(trect.bottom()),
-            );
-            let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
+            // Bake the lower layer's opacity into its pixels first: the
+            // merged layer must represent the combined appearance, not
+            // have the lower opacity re-applied to merged-in top pixels
+            // (which dimmed opaque top content after merging). By
+            // source-over associativity over(below*bop, top*topop)
+            // composited at opacity 1 matches the pre-merge stack.
             {
-                let below = &self.layers[bi];
-                grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
+                let below = &mut self.layers[bi];
+                if below.opacity < 1.0 {
+                    scale_alpha(&mut below.raster, below.opacity);
+                }
+                below.opacity = 1.0;
             }
-            // Composite the top layer straight from its raster,
-            // scaling alpha on the fly for translucency (no 4K clone).
-            let opacity = self.layers[ai].opacity;
-            let top = &self.layers[ai];
-            if opacity >= 1.0 {
-                grown.paste_over(&top.raster, top.ox - ux0, top.oy - uy0);
+            let fits_inside = trect.x >= brect.x
+                && trect.y >= brect.y
+                && trect.right() <= brect.right()
+                && trect.bottom() <= brect.bottom();
+            if fits_inside {
+                // Contained top layer (e.g. a small pasted image merged
+                // into a 4K background): blend in place, zero new alloc.
+                let (left, right) = self.layers.split_at_mut(ai);
+                let below = &mut left[bi];
+                let top = &right[0];
+                below.raster.paste_over_alpha(
+                    &top.raster,
+                    top.ox - below.ox,
+                    top.oy - below.oy,
+                    Some(top.opacity),
+                );
             } else {
-                grown.paste_over_alpha(&top.raster, top.ox - ux0, top.oy - uy0, Some(opacity));
+                let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
+                let (ux1, uy1) = (
+                    brect.right().max(trect.right()),
+                    brect.bottom().max(trect.bottom()),
+                );
+                let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
+                {
+                    let below = &self.layers[bi];
+                    grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
+                }
+                {
+                    let top = &self.layers[ai];
+                    grown.paste_over_alpha(
+                        &top.raster,
+                        top.ox - ux0,
+                        top.oy - uy0,
+                        Some(top.opacity),
+                    );
+                }
+                let below = &mut self.layers[bi];
+                below.raster = grown;
+                below.ox = ux0;
+                below.oy = uy0;
             }
-            let below = &mut self.layers[bi];
-            below.raster = grown;
-            below.ox = ux0;
-            below.oy = uy0;
         }
         self.layers.remove(ai);
         self.active = bi;
@@ -1015,7 +1104,7 @@ pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
     // screenshots) -> nothing to trim, no full scan.
     {
         let content = |x: u32, y: u32| {
-            let i = ((y * src.w + x) * 4) as usize;
+            let i = (y as usize * src.w as usize + x as usize) * 4;
             trim_content_px(&src.px[i..i + 4])
         };
         if (0..src.w).all(|x| content(x, 0))
@@ -1072,10 +1161,10 @@ pub fn trim_transparent(src: Raster) -> (Raster, i32, i32) {
 
 /// Scale every pixel's alpha by `factor` (0..=1), rounding.
 pub fn scale_alpha(r: &mut Raster, factor: f64) {
-    let f = factor.clamp(0.0, 1.0);
+    let lut = alpha_lut(factor);
     let px = r.px.as_mut_slice();
     for p in px.chunks_exact_mut(4) {
-        p[3] = (p[3] as f64 * f).round() as u8;
+        p[3] = lut[p[3] as usize];
     }
 }
 
@@ -1113,13 +1202,23 @@ fn rotate_cw(r: &Raster) -> Raster {
     let dst_stride = h * 4;
     let spx: &[u8] = &r.px;
     let dpx = out.px.as_mut_slice();
-    for y in 0..h {
-        let srow = &spx[y * src_stride..(y + 1) * src_stride];
-        let dx = h - 1 - y;
-        for x in 0..w {
-            let di = x * dst_stride + dx * 4;
-            let si = x * 4;
-            dpx[di..di + 4].copy_from_slice(&srow[si..si + 4]);
+    // CW maps source (x, y) -> dest (h - 1 - y, x): a fixed source x
+    // with consecutive source y writes contiguous pixels along one
+    // destination row. Tiling 32x32 keeps reads and writes L1-resident
+    // instead of 16KB-stride scattered writes across 4K columns.
+    const TILE: usize = 32;
+    for bx in (0..w).step_by(TILE) {
+        let x_end = (bx + TILE).min(w);
+        for by in (0..h).step_by(TILE) {
+            let y_end = (by + TILE).min(h);
+            for x in bx..x_end {
+                let dstart = x * dst_stride + (h - y_end) * 4;
+                let dend = x * dst_stride + (h - by) * 4;
+                for (chunk, y) in dpx[dstart..dend].chunks_exact_mut(4).zip((by..y_end).rev()) {
+                    let si = y * src_stride + x * 4;
+                    chunk.copy_from_slice(&spx[si..si + 4]);
+                }
+            }
         }
     }
     out
@@ -1134,10 +1233,6 @@ pub fn stamp(r: &mut Raster, cx: i32, cy: i32, size: u32, color: Color) {
     }
     let size = size.max(1) as i32;
     let r0 = size / 2;
-    let rad = size as f64 / 2.0;
-    let rad2 = rad * rad;
-    // Clip the square to the raster once instead of bounds-checking
-    // every pixel of every dab (big brushes stamp thousands of px).
     let x0 = (cx - r0).max(0);
     let y0 = (cy - r0).max(0);
     let x1 = (cx - r0 + size - 1).min(r.w as i32 - 1);
@@ -1148,20 +1243,70 @@ pub fn stamp(r: &mut Raster, cx: i32, cy: i32, size: u32, color: Color) {
     let opaque = color[3] == 255;
     let lw = r.w as usize;
     let px = r.px.as_mut_slice();
-    for y in y0..=y1 {
-        let dy = y as f64 - cy as f64 + 0.5;
-        let dy2 = dy * dy;
-        let row = y as usize * lw;
-        for x in x0..=x1 {
-            let dx = x as f64 - cx as f64 + 0.5;
-            // size 1-2: fill the whole block; larger: round dab.
-            if size <= 2 || dx * dx + dy2 <= rad2 {
-                let i = (row + x as usize) * 4;
-                if opaque {
-                    px[i..i + 4].copy_from_slice(&color);
-                } else {
-                    blend_px(&mut px[i..i + 4], color);
+    if size <= 2 {
+        // 1-2 px brush fills the square block; no circle test needed.
+        for y in y0..=y1 {
+            let start = (y as usize * lw + x0 as usize) * 4;
+            let s = &mut px[start..start + (x1 - x0 + 1) as usize * 4];
+            if opaque {
+                for p in s.chunks_exact_mut(4) {
+                    p.copy_from_slice(&color);
                 }
+            } else {
+                for p in s.chunks_exact_mut(4) {
+                    blend_px(p, color);
+                }
+            }
+        }
+        return;
+    }
+    // Row spans: one sqrt per row instead of f64 dx*dx+dy*dy + branch
+    // per pixel, and the inner loop is a contiguous slice. Odd sizes
+    // centre on pixel (cx, cy) (offset 0); even sizes centre between
+    // pixels (offset 0.5) so the dab is symmetric instead of shifted.
+    let rad = size as f64 / 2.0;
+    let rad2 = rad * rad;
+    let center = cx as f64 - if size % 2 == 0 { 0.5 } else { 0.0 };
+    let center_y = cy as f64 - if size % 2 == 0 { 0.5 } else { 0.0 };
+    for y in y0..=y1 {
+        let dy = y as f64 - center_y;
+        let rem = rad2 - dy * dy;
+        if rem < 0.0 {
+            continue;
+        }
+        let half = rem.sqrt();
+        let mut xa = (center - half).ceil() as i32;
+        let mut xb = (center + half).floor() as i32;
+        while xa <= xb && {
+            let dx = xa as f64 - center;
+            dx * dx + dy * dy > rad2
+        } {
+            xa += 1;
+        }
+        while xb >= xa && {
+            let dx = xb as f64 - center;
+            dx * dx + dy * dy > rad2
+        } {
+            xb -= 1;
+        }
+        if xa < x0 {
+            xa = x0;
+        }
+        if xb > x1 {
+            xb = x1;
+        }
+        if xb < xa {
+            continue;
+        }
+        let start = (y as usize * lw + xa as usize) * 4;
+        let s = &mut px[start..start + (xb - xa + 1) as usize * 4];
+        if opaque {
+            for p in s.chunks_exact_mut(4) {
+                p.copy_from_slice(&color);
+            }
+        } else {
+            for p in s.chunks_exact_mut(4) {
+                blend_px(p, color);
             }
         }
     }
@@ -1174,8 +1319,6 @@ pub fn stamp_erase(r: &mut Raster, cx: i32, cy: i32, size: u32, strength: u8) {
     }
     let size = size.max(1) as i32;
     let r0 = size / 2;
-    let rad = size as f64 / 2.0;
-    let rad2 = rad * rad;
     let x0 = (cx - r0).max(0);
     let y0 = (cy - r0).max(0);
     let x1 = (cx - r0 + size - 1).min(r.w as i32 - 1);
@@ -1186,21 +1329,49 @@ pub fn stamp_erase(r: &mut Raster, cx: i32, cy: i32, size: u32, strength: u8) {
     let lw = r.w as usize;
     let keep = 255 - strength as u32;
     let px = r.px.as_mut_slice();
+    let rad = size as f64 / 2.0;
+    let rad2 = rad * rad;
     for y in y0..=y1 {
-        let dy = y as f64 - cy as f64 + 0.5;
-        let dy2 = dy * dy;
         let row = y as usize * lw;
-        for x in x0..=x1 {
-            let dx = x as f64 - cx as f64 + 0.5;
-            if size <= 2 || dx * dx + dy2 <= rad2 {
-                let i = (row + x as usize) * 4;
-                let a = px[i + 3] as u32 * keep / 255;
-                px[i + 3] = a as u8;
-                if a == 0 {
-                    px[i] = 0;
-                    px[i + 1] = 0;
-                    px[i + 2] = 0;
-                }
+        let (xa, xb) = if size <= 2 {
+            (x0, x1)
+        } else {
+            let half_off = if size % 2 == 0 { 0.5 } else { 0.0 };
+            let ccx = cx as f64 - half_off;
+            let ccy = cy as f64 - half_off;
+            let dy = y as f64 - ccy;
+            let rem = rad2 - dy * dy;
+            if rem < 0.0 {
+                continue;
+            }
+            let half = rem.sqrt();
+            let mut xa = (ccx - half).ceil() as i32;
+            let mut xb = (ccx + half).floor() as i32;
+            while xa <= xb && {
+                let dx = xa as f64 - ccx;
+                dx * dx + dy * dy > rad2
+            } {
+                xa += 1;
+            }
+            while xb >= xa && {
+                let dx = xb as f64 - ccx;
+                dx * dx + dy * dy > rad2
+            } {
+                xb -= 1;
+            }
+            (xa.max(x0), xb.min(x1))
+        };
+        if xb < xa {
+            continue;
+        }
+        for x in xa..=xb {
+            let i = (row + x as usize) * 4;
+            let a = px[i + 3] as u32 * keep / 255;
+            px[i + 3] = a as u8;
+            if a == 0 {
+                px[i] = 0;
+                px[i + 1] = 0;
+                px[i + 2] = 0;
             }
         }
     }
@@ -1212,8 +1383,12 @@ fn blend_px(d: &mut [u8], src: Color) {
     if src[3] == 0 {
         return;
     }
-    if src[3] == 255 {
+    if src[3] == 255 || d[3] == 0 {
         d.copy_from_slice(&src);
+        return;
+    }
+    if d[3] == 255 {
+        blend_lerp_opaque(d, src, src[3] as u32);
         return;
     }
     let out = blend_over([d[0], d[1], d[2], d[3]], src);
@@ -1239,27 +1414,45 @@ pub fn draw_line(r: &mut Raster, x0: i32, y0: i32, x1: i32, y1: i32, size: u32, 
 /// Span/scanline based: pushes one seed per contiguous run on the
 /// adjacent rows instead of four neighbours per pixel, keeping the
 /// stack and visited work small on large 4K fills.
-pub fn flood_fill(r: &mut Raster, x: i32, y: i32, color: Color, tolerance: u8) {
+/// Returns the canvas/raster bounds `(x, y, w, h)` (as `IRect`) that
+/// were actually changed, or an empty `IRect` when nothing matched.
+pub fn flood_fill(r: &mut Raster, x: i32, y: i32, color: Color, tolerance: u8) -> IRect {
     let w = r.w as i32;
     let h = r.h as i32;
     if x < 0 || y < 0 || x >= w || y >= h {
-        return;
+        return IRect::new(0, 0, 0, 0);
     }
     let seed = r.get(x, y).unwrap();
-    if seed == color {
-        return;
+    if seed == color && tolerance == 0 {
+        return IRect::new(0, 0, 0, 0);
     }
-    let tol = tolerance as i32;
+    let (l0, l1, l2, l3) = (
+        seed[0].saturating_sub(tolerance),
+        seed[1].saturating_sub(tolerance),
+        seed[2].saturating_sub(tolerance),
+        seed[3].saturating_sub(tolerance),
+    );
+    let (h0, h1, h2, h3) = (
+        seed[0].saturating_add(tolerance),
+        seed[1].saturating_add(tolerance),
+        seed[2].saturating_add(tolerance),
+        seed[3].saturating_add(tolerance),
+    );
     let close = |p: &[u8]| -> bool {
-        (p[0] as i32 - seed[0] as i32).abs() <= tol
-            && (p[1] as i32 - seed[1] as i32).abs() <= tol
-            && (p[2] as i32 - seed[2] as i32).abs() <= tol
-            && (p[3] as i32 - seed[3] as i32).abs() <= tol
+        p[0] >= l0
+            && p[0] <= h0
+            && p[1] >= l1
+            && p[1] <= h1
+            && p[2] >= l2
+            && p[2] <= h2
+            && p[3] >= l3
+            && p[3] <= h3
     };
     let wu = w as usize;
     let row_bytes = wu * 4;
     let mut visited = vec![false; wu * h as usize];
     let mut stack: Vec<(i32, i32)> = vec![(x, y)];
+    let (mut bx0, mut by0, mut bx1, mut by1) = (x, y, x + 1, y + 1);
     let px = r.px.as_mut_slice();
     while let Some((sx, sy)) = stack.pop() {
         let row = sy as usize * row_bytes;
@@ -1291,11 +1484,15 @@ pub fn flood_fill(r: &mut Raster, x: i32, y: i32, color: Color, tolerance: u8) {
             }
             rx = rxi;
         }
-        for xx in lx..=rx {
-            visited[vrow + xx] = true;
-            let i = row + xx * 4;
-            px[i..i + 4].copy_from_slice(&color);
+        visited[vrow + lx..=vrow + rx].fill(true);
+        let run_start = row + lx * 4;
+        for chunk in px[run_start..row + (rx + 1) * 4].chunks_exact_mut(4) {
+            chunk.copy_from_slice(&color);
         }
+        bx0 = bx0.min(lx as i32);
+        bx1 = bx1.max(rx as i32 + 1);
+        by0 = by0.min(sy);
+        by1 = by1.max(sy + 1);
         // Push one seed per contiguous candidate run on adjacent rows.
         for ny in [sy - 1, sy + 1] {
             if ny < 0 || ny >= h {
@@ -1322,6 +1519,7 @@ pub fn flood_fill(r: &mut Raster, x: i32, y: i32, color: Color, tolerance: u8) {
             }
         }
     }
+    IRect::new(bx0, by0, (bx1 - bx0) as u32, (by1 - by0) as u32)
 }
 
 /// Shape fill/outline mode (the Paint.NET "Fill" setting).
@@ -1334,6 +1532,37 @@ pub enum ShapeMode {
 
 /// Axis-aligned rectangle from `rect`: filled interior and/or a
 /// border `outline_width` px thick drawn inside the rect.
+/// Fill a clipped axis-aligned rect span-by-span with `color`
+/// (source-over; opaque colour writes full rows directly).
+fn fill_area(r: &mut Raster, rect: IRect, color: Color) {
+    if rect.is_empty() || color[3] == 0 {
+        return;
+    }
+    let cr = rect.clamp(r.w, r.h);
+    if cr.is_empty() {
+        return;
+    }
+    let lw = r.w as usize;
+    let px = r.px.as_mut_slice();
+    let row_bytes = cr.w as usize * 4;
+    for y in cr.y..cr.y + cr.h as i32 {
+        let s = (y as usize * lw + cr.x as usize) * 4;
+        let row = &mut px[s..s + row_bytes];
+        if color[3] == 255 {
+            for p in row.chunks_exact_mut(4) {
+                p.copy_from_slice(&color);
+            }
+        } else {
+            for p in row.chunks_exact_mut(4) {
+                blend_px(p, color);
+            }
+        }
+    }
+}
+
+/// Axis-aligned rectangle from `rect`: filled interior and/or a
+/// border `outline_width` px thick drawn inside the rect. Both fill
+/// and outline composite source-over (matching the Cairo preview).
 pub fn rect_shape(
     r: &mut Raster,
     rect: IRect,
@@ -1342,40 +1571,56 @@ pub fn rect_shape(
     outline: Color,
     outline_width: u32,
 ) {
-    // Draw in canvas coords; inset borders sit inside the rect.
-    let x0 = rect.x;
-    let y0 = rect.y;
-    let x1 = rect.right() - 1;
-    let y1 = rect.bottom() - 1;
-    let w = outline_width.max(1) as i32;
-    let cx0 = x0.max(0);
-    let cy0 = y0.max(0);
-    let cx1 = x1.min(r.w as i32 - 1);
-    let cy1 = y1.min(r.h as i32 - 1);
-    if cx1 < cx0 || cy1 < cy0 {
+    if rect.is_empty() {
         return;
     }
-    let lw = r.w as usize;
-    let px = r.px.as_mut_slice();
-    for y in cy0..=cy1 {
-        let row = y as usize * lw;
-        for x in cx0..=cx1 {
-            let edge = (x - x0).min(y - y0).min(x1 - x).min(y1 - y);
-            let is_border = edge < w;
-            let i = (row + x as usize) * 4;
-            match mode {
-                ShapeMode::Filled => px[i..i + 4].copy_from_slice(&fill),
-                ShapeMode::Outline => {
-                    if is_border {
-                        blend_px(&mut px[i..i + 4], outline);
-                    }
+    let w = outline_width.max(1);
+    let min_dim = rect.w.min(rect.h);
+    // A pixel's distance to the nearest edge peaks at floor((min_dim-1)/2),
+    // so the outline covers the whole rect once 2*w >= min_dim.
+    let full_border = (w as u64) * 2 >= min_dim as u64;
+    match mode {
+        ShapeMode::Filled => fill_area(r, rect, fill),
+        ShapeMode::Outline => {
+            if full_border {
+                fill_area(r, rect, outline);
+            } else {
+                let b = w as i32;
+                // Top and bottom bands across full width, plus left and
+                // right bands between them: perimeter work only.
+                fill_area(r, IRect::new(rect.x, rect.y, rect.w, w), outline);
+                fill_area(r, IRect::new(rect.x, rect.bottom() - b, rect.w, w), outline);
+                let ih = (rect.h - 2 * w).max(0);
+                if ih > 0 {
+                    fill_area(r, IRect::new(rect.x, rect.y + b, w, ih as u32), outline);
+                    fill_area(
+                        r,
+                        IRect::new(rect.right() - b, rect.y + b, w, ih as u32),
+                        outline,
+                    );
                 }
-                ShapeMode::Both => {
-                    if is_border {
-                        blend_px(&mut px[i..i + 4], outline);
-                    } else {
-                        px[i..i + 4].copy_from_slice(&fill);
-                    }
+            }
+        }
+        ShapeMode::Both => {
+            if full_border {
+                fill_area(r, rect, outline);
+            } else {
+                let b = w as i32;
+                fill_area(
+                    r,
+                    IRect::new(rect.x + b, rect.y + b, rect.w - 2 * w, rect.h - 2 * w),
+                    fill,
+                );
+                fill_area(r, IRect::new(rect.x, rect.y, rect.w, w), outline);
+                fill_area(r, IRect::new(rect.x, rect.bottom() - b, rect.w, w), outline);
+                let ih = (rect.h - 2 * w).max(0);
+                if ih > 0 {
+                    fill_area(r, IRect::new(rect.x, rect.y + b, w, ih as u32), outline);
+                    fill_area(
+                        r,
+                        IRect::new(rect.right() - b, rect.y + b, w, ih as u32),
+                        outline,
+                    );
                 }
             }
         }
@@ -1384,7 +1629,8 @@ pub fn rect_shape(
 
 /// Ellipse inscribed in `rect` (Paint.NET draws the ellipse that
 /// fits the drag rect). Outline is the band between the outer
-/// ellipse and the one shrunk by `outline_width`.
+/// ellipse and the one shrunk by `outline_width`. Fill and outline
+/// both composite source-over (matching the Cairo preview).
 pub fn ellipse_shape(
     r: &mut Raster,
     rect: IRect,
@@ -1410,39 +1656,67 @@ pub fn ellipse_shape(
         let dy = (y as f64 + 0.5 - cy) / ery;
         dx * dx + dy * dy <= 1.0
     };
-    let cx0 = rect.x.max(0);
-    let cy0 = rect.y.max(0);
-    let cx1 = rect.right() - 1;
-    let cy1 = rect.bottom() - 1;
-    let rx1 = cx1.min(r.w as i32 - 1);
-    let ry1 = cy1.min(r.h as i32 - 1);
-    if rx1 < cx0 || ry1 < cy0 {
-        return;
-    }
-    let lw = r.w as usize;
-    let px = r.px.as_mut_slice();
-    for y in cy0..=ry1 {
-        let row = y as usize * lw;
-        for x in cx0..=rx1 {
-            let outer = inside(x, y, rx, ry);
-            if !outer {
-                continue;
-            }
-            let border = !inside(x, y, irx, iry);
-            let i = (row + x as usize) * 4;
-            match mode {
-                ShapeMode::Filled => px[i..i + 4].copy_from_slice(&fill),
-                ShapeMode::Outline => {
-                    if border {
-                        blend_px(&mut px[i..i + 4], outline);
+    // Horizontal span of the ellipse on row y, verified at the two
+    // endpoints with `inside` so the pixel set matches exactly.
+    let row_span = |y: i32, erx: f64, ery: f64| -> Option<(i32, i32)> {
+        if erx <= 0.0 || ery <= 0.0 {
+            return None;
+        }
+        let ny = (y as f64 + 0.5 - cy) / ery;
+        let rem = 1.0 - ny * ny;
+        if rem < 0.0 {
+            return None;
+        }
+        let half_w = erx * rem.sqrt();
+        let mut xa = (cx - half_w - 0.5).ceil() as i32;
+        let mut xb = (cx + half_w - 0.5).floor() as i32;
+        while xa <= xb && !inside(xa, y, erx, ery) {
+            xa += 1;
+        }
+        while xb >= xa && !inside(xb, y, erx, ery) {
+            xb -= 1;
+        }
+        if xb < xa {
+            None
+        } else {
+            Some((xa, xb))
+        }
+    };
+    let draw_run = |r: &mut Raster, y: i32, xa: i32, xb: i32, color: Color| {
+        if xb >= xa {
+            fill_area(r, IRect::new(xa, y, (xb - xa + 1) as u32, 1), color);
+        }
+    };
+    let y_start = rect.y.max(0);
+    let y_end = (rect.bottom() - 1).min(r.h as i32 - 1);
+    for y in y_start..=y_end {
+        let Some((oxa, oxb)) = row_span(y, rx, ry) else {
+            continue;
+        };
+        let oxa = oxa.max(0);
+        let oxb = oxb.min(r.w as i32 - 1);
+        if oxb < oxa {
+            continue;
+        }
+        match mode {
+            ShapeMode::Filled => draw_run(r, y, oxa, oxb, fill),
+            ShapeMode::Outline | ShapeMode::Both => {
+                let inner = row_span(y, irx, iry);
+                match inner {
+                    Some((ixa, ixb)) => {
+                        let ixa = ixa.max(oxa);
+                        let ixb = ixb.min(oxb);
+                        if ixa <= ixb {
+                            draw_run(r, y, oxa, ixa - 1, outline);
+                            draw_run(r, y, ixb + 1, oxb, outline);
+                            if mode == ShapeMode::Both {
+                                draw_run(r, y, ixa, ixb, fill);
+                            }
+                        } else {
+                            draw_run(r, y, oxa, oxb, outline);
+                        }
                     }
-                }
-                ShapeMode::Both => {
-                    if border {
-                        blend_px(&mut px[i..i + 4], outline);
-                    } else {
-                        px[i..i + 4].copy_from_slice(&fill);
-                    }
+                    None => draw_run(r, y, oxa, oxb, outline),
                 }
             }
         }
@@ -1451,16 +1725,32 @@ pub fn ellipse_shape(
 
 // ---- file / clipboard image IO ----
 
+/// Strict decode limits so a malformed or hostile image/clipboard
+/// payload cannot request an unbounded multi-gigabyte canvas and
+/// abort the process (allocation failure bypasses panic hooks).
+fn image_limits() -> image::Limits {
+    let mut l = image::Limits::default();
+    l.max_image_width = Some(16_384);
+    l.max_image_height = Some(16_384);
+    l
+}
+
 pub fn load_raster(path: &Path) -> Result<Raster, String> {
-    let img = image::ImageReader::open(path)
-        .map_err(|e| format!("{}: {e}", path.display()))?
+    let mut reader =
+        image::ImageReader::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    reader.limits(image_limits());
+    let img = reader
         .decode()
         .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(Raster::from_image_buffer(img.into_rgba8()))
 }
 
 pub fn decode_bytes(bytes: &[u8]) -> Result<Raster, String> {
-    let img = image::load_from_memory(bytes).map_err(|e| format!("{e}"))?;
+    let mut reader = image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|e| format!("{e}"))?;
+    reader.limits(image_limits());
+    let img = reader.decode().map_err(|e| format!("{e}"))?;
     Ok(Raster::from_image_buffer(img.into_rgba8()))
 }
 
@@ -1473,7 +1763,9 @@ pub fn encode_png(r: Raster) -> Result<Vec<u8>, String> {
 }
 
 /// Save by extension (png/jpg/jpeg/bmp/gif). JPEG flattens onto
-/// white so transparency does not turn black.
+/// white so transparency does not turn black. Writes to a sibling
+/// temp file and renames atomically so a mid-save error (e.g. disk
+/// full) never destroys an existing good file.
 pub fn save_raster(path: &Path, r: Raster) -> Result<(), String> {
     let ext = path
         .extension()
@@ -1484,8 +1776,26 @@ pub fn save_raster(path: &Path, r: Raster) -> Result<(), String> {
     } else {
         image::DynamicImage::ImageRgba8(r.into_image_buffer())
     };
-    img.save(path)
-        .map_err(|e| format!("{}: {e}", path.display()))
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "image".into());
+    let tmp_name = match path.extension() {
+        Some(e) => format!(".{stem}.waypaint-tmp.{}", e.to_string_lossy()),
+        None => format!(".{stem}.waypaint-tmp"),
+    };
+    let tmp = path.with_file_name(tmp_name);
+    let write_res = img
+        .save(&tmp)
+        .map_err(|e| format!("{}: {e}", path.display()));
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    std::fs::rename(&tmp, path).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{}: {e}", path.display())
+    })
 }
 
 #[cfg(test)]
@@ -2192,6 +2502,250 @@ mod tests {
         assert_eq!((tx2, ty2), (3, 3));
         assert_eq!((t2.w, t2.h), (4, 4));
         assert_eq!(t2.get(1, 1), Some([0, 0, 0, 20]));
+    }
+
+    fn blend_over_float_ref(dst: Color, src: Color) -> Color {
+        let sa = src[3] as f32 / 255.0;
+        let da = dst[3] as f32 / 255.0;
+        let oa = sa + da * (1.0 - sa);
+        if oa <= 0.0 {
+            return TRANSPARENT;
+        }
+        let mut out = [0u8; 4];
+        for i in 0..3 {
+            let v = (src[i] as f32 * sa + dst[i] as f32 * da * (1.0 - sa)) / oa;
+            out[i] = v.round().clamp(0.0, 255.0) as u8;
+        }
+        out[3] = (oa * 255.0).round() as u8;
+        out
+    }
+
+    fn assert_close_raster(a: &Raster, b: &Raster, tol: u8, ctx: &str) {
+        assert_eq!((a.w, a.h), (b.w, b.h), "{ctx} size");
+        let mut worst = 0i32;
+        for (pa, pb) in a.px.chunks_exact(4).zip(b.px.chunks_exact(4)) {
+            for i in 0..4 {
+                worst = worst.max((pa[i] as i32 - pb[i] as i32).abs());
+            }
+        }
+        assert!(
+            worst <= tol as i32,
+            "{ctx}: worst channel diff {worst} > {tol}"
+        );
+    }
+
+    #[test]
+    fn blend_over_fixed_point_matches_reference() {
+        let mut rng = Lcg(0x1234_5678_9abc_def0);
+        for _ in 0..300_000 {
+            let dst = [rng.byte(), rng.byte(), rng.byte(), rng.byte()];
+            let src = [rng.byte(), rng.byte(), rng.byte(), rng.byte()];
+            let got = blend_over(dst, src);
+            let want = blend_over_float_ref(dst, src);
+            for i in 0..4 {
+                assert!(
+                    (got[i] as i32 - want[i] as i32).abs() <= 1,
+                    "blend {src:?} over {dst:?}: got {got:?}, want {want:?}"
+                );
+            }
+        }
+        assert_eq!(blend_over(WHITE, [255, 0, 0, 128]), [255, 127, 127, 255]);
+        assert_eq!(blend_over([1, 2, 3, 0], [9, 8, 7, 40]), [9, 8, 7, 40]);
+        for sa in 1..255u32 {
+            for c in [0u8, 1, 17, 63, 128, 200, 254, 255] {
+                for d in [0u8, 1, 17, 63, 128, 200, 254, 255] {
+                    let mut px = [d, d, d, 255];
+                    blend_lerp_opaque(&mut px, [c, c, c, sa as u8], sa);
+                    let want = blend_over([d, d, d, 255], [c, c, c, sa as u8]);
+                    assert!(
+                        (px[0] as i32 - want[0] as i32).abs() <= 1 && px[3] == 255,
+                        "lerp sa={sa} c={c} d={d}: {px:?} vs {want:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn merge_down_preserves_composite_for_layer_opacities_and_overlap() {
+        for bop in [1.0, 0.5, 0.25] {
+            for top in [1.0, 0.6] {
+                for inside in [true, false] {
+                    let mut doc = Document::new(12, 10, Some([20, 40, 60, 255]));
+                    {
+                        let b = &mut doc.layers[0];
+                        b.raster = Raster::new(12, 10, [30, 90, 180, 255]);
+                        b.opacity = bop;
+                    }
+                    let mut l = Layer::new("Top", 5, 4);
+                    l.raster = Raster::new(5, 4, [220, 40, 20, 255]);
+                    l.raster.set(0, 0, [220, 40, 20, 128]);
+                    l.opacity = top;
+                    if inside {
+                        l.ox = 3;
+                        l.oy = 2;
+                    } else {
+                        l.ox = 9;
+                        l.oy = 7;
+                    }
+                    doc.layers.push(l);
+                    doc.active = 1;
+                    let before = doc.composite();
+                    doc.merge_down();
+                    assert_eq!(doc.layers.len(), 1);
+                    assert_eq!(doc.layers[0].opacity, 1.0);
+                    let after = doc.composite();
+                    assert_close_raster(
+                        &before,
+                        &after,
+                        1,
+                        &format!("merge bop={bop} top={top} inside={inside}"),
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn stamp_odd_sizes_are_symmetric() {
+        for size in [3u32, 5, 7, 9] {
+            let mut r = Raster::transparent(31, 31);
+            stamp(&mut r, 15, 15, size, [10, 20, 30, 255]);
+            for dy in 0..size as i32 / 2 + 1 {
+                for dx in 0..size as i32 / 2 + 1 {
+                    let c1 = r.get(15 - dx, 15 - dy);
+                    let c2 = r.get(15 + dx, 15 - dy);
+                    let c3 = r.get(15 - dx, 15 + dy);
+                    let c4 = r.get(15 + dx, 15 + dy);
+                    assert_eq!(c1, c2, "size {size} horizontal symmetry");
+                    assert_eq!(c1, c3, "size {size} vertical symmetry");
+                    assert_eq!(c1, c4, "size {size} diagonal symmetry");
+                }
+            }
+            let half = size as i32 / 2;
+            assert_eq!(
+                r.get(15, 15 - half),
+                Some([10, 20, 30, 255]),
+                "size {size} touches top"
+            );
+            assert_eq!(
+                r.get(15, 15 + half),
+                Some([10, 20, 30, 255]),
+                "size {size} touches bottom"
+            );
+        }
+    }
+
+    #[test]
+    fn flood_fill_with_tolerance_fills_near_seed_even_when_seed_is_fill_color() {
+        let mut r = Raster::new(3, 1, [255, 0, 0, 255]);
+        r.set(1, 0, [250, 0, 0, 255]);
+        flood_fill(&mut r, 0, 0, [255, 0, 0, 255], 10);
+        assert_eq!(r.get(1, 0), Some([255, 0, 0, 255]));
+    }
+
+    #[test]
+    fn shapes_source_over_semitransparent_fill_and_exact_spans() {
+        // Semi-transparent fill composites over existing pixels (not replace).
+        let mut r = Raster::new(20, 20, WHITE);
+        let fill = [0, 0, 255, 128];
+        rect_shape(
+            &mut r,
+            IRect::new(2, 2, 10, 10),
+            ShapeMode::Filled,
+            fill,
+            BLACK,
+            2,
+        );
+        let expected = blend_over(WHITE, fill);
+        assert_eq!(r.get(6, 6), Some(expected));
+
+        // Compare span-based shapes against brute-force per-pixel reference.
+        for (mode, bw, rect) in [
+            (ShapeMode::Outline, 5u32, IRect::new(-3, 4, 33, 25)),
+            (ShapeMode::Filled, 5, IRect::new(-3, 4, 33, 25)),
+            (ShapeMode::Both, 5, IRect::new(-3, 4, 33, 25)),
+            (ShapeMode::Both, 20, IRect::new(2, 2, 10, 30)),
+            (ShapeMode::Outline, 7, IRect::new(3, 2, 10, 30)),
+            (ShapeMode::Both, 2, IRect::new(3, 2, 10, 30)),
+        ] {
+            let (mut a, mut b) = (
+                Raster::new(40, 35, [50, 60, 70, 255]),
+                Raster::new(40, 35, [50, 60, 70, 255]),
+            );
+            let (f, o) = ([200, 10, 30, 140], [10, 200, 30, 180]);
+            rect_shape(&mut a, rect, mode, f, o, bw);
+            for y in 0..35 {
+                for x in 0..40 {
+                    if !rect.contains(x, y) {
+                        continue;
+                    }
+                    let edge = (x - rect.x)
+                        .min(y - rect.y)
+                        .min(rect.right() - 1 - x)
+                        .min(rect.bottom() - 1 - y);
+                    let border = edge < bw.max(1) as i32;
+                    match mode {
+                        ShapeMode::Filled => blend_px(
+                            &mut b.px[((y * 40 + x) * 4) as usize..((y * 40 + x) * 4) as usize + 4],
+                            f,
+                        ),
+                        ShapeMode::Outline if border => blend_px(
+                            &mut b.px[((y * 40 + x) * 4) as usize..((y * 40 + x) * 4) as usize + 4],
+                            o,
+                        ),
+                        ShapeMode::Both if border => blend_px(
+                            &mut b.px[((y * 40 + x) * 4) as usize..((y * 40 + x) * 4) as usize + 4],
+                            o,
+                        ),
+                        ShapeMode::Both => blend_px(
+                            &mut b.px[((y * 40 + x) * 4) as usize..((y * 40 + x) * 4) as usize + 4],
+                            f,
+                        ),
+                        ShapeMode::Outline => {}
+                    }
+                }
+            }
+            assert_eq!(a, b, "rect_shape span mismatch mode={mode:?}");
+
+            let (mut ea, mut eb) = (a.clone(), a.clone());
+            ellipse_shape(&mut ea, rect, mode, f, o, bw);
+            let cx = rect.x as f64 + rect.w as f64 / 2.0;
+            let cy = rect.y as f64 + rect.h as f64 / 2.0;
+            let (rx, ry) = (rect.w as f64 / 2.0, rect.h as f64 / 2.0);
+            let (irx, iry) = ((rx - bw as f64).max(0.0), (ry - bw as f64).max(0.0));
+            for y in 0..35 {
+                for x in 0..40 {
+                    if x < 0 || y < 0 {
+                        continue;
+                    }
+                    let outer = {
+                        let dx = (x as f64 + 0.5 - cx) / rx;
+                        let dy = (y as f64 + 0.5 - cy) / ry;
+                        dx * dx + dy * dy <= 1.0
+                    };
+                    if !outer {
+                        continue;
+                    }
+                    let inner = if irx <= 0.0 || iry <= 0.0 {
+                        false
+                    } else {
+                        let dx = (x as f64 + 0.5 - cx) / irx;
+                        let dy = (y as f64 + 0.5 - cy) / iry;
+                        dx * dx + dy * dy <= 1.0
+                    };
+                    let idx = (y as usize * 40 + x as usize) * 4;
+                    match mode {
+                        ShapeMode::Filled => blend_px(&mut eb.px[idx..idx + 4], f),
+                        ShapeMode::Outline if !inner => blend_px(&mut eb.px[idx..idx + 4], o),
+                        ShapeMode::Both if !inner => blend_px(&mut eb.px[idx..idx + 4], o),
+                        ShapeMode::Both => blend_px(&mut eb.px[idx..idx + 4], f),
+                        _ => {}
+                    }
+                }
+            }
+            assert_eq!(ea, eb, "ellipse_shape span mismatch mode={mode:?}");
+        }
     }
 
     #[test]

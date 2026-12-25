@@ -24,7 +24,8 @@ crates/waypaint-core/   BACKEND, GUI-free: Raster (RGBA8 straight
                         layer stack + snapshot history), ops:
                         crop, resize_canvas, paste (expands canvas
                         to fit, new layer), flip/rotate, composite,
-                        flood_fill, stamp/line/rect/ellipse shapes,
+                        flood_fill (returns changed IRect), stamp/line/rect/
+                        ellipse shapes,
                         image IO (png/jpeg/bmp/gif via `image`).
 crates/waypaint/        FRONTEND: main.rs Wayland plumbing
                         (xdg-shell, SHM double buffer, seat,
@@ -42,7 +43,14 @@ Shape previews mirror the committed raster geometry/colours:
 `IRect::span` pixel bounds, `brush_size` inside outline band
 (even-odd ring / outer-fill-then-inner-fill), exact primary/secondary
 colours; ellipse paths are cubic Beziers in user space (no
-scaled-CTM stroke, which distorted thickness).
+scaled-CTM stroke, which distorted thickness). Shape fills AND
+outlines composite source-over in core (`fill_area`/`blend_px`) so
+semi-transparent fills match the Cairo `OVER` preview. Brush dabs
+are symmetric: odd sizes centre on pixel `(cx, cy)`, even sizes
+between pixels. Move Layer pushes history and builds drag surfaces
+*only* when the offset actually changes (press/no-op click never
+clears redo or dirties the doc; `drag_*` caches cleared on tool
+switch/doc reset).
 
 ## Load-bearing behaviours
 
@@ -67,9 +75,18 @@ scaled-CTM stroke, which distorted thickness).
   single repaint per event. Strokes/shapes/clear/fill/visibility
   mark only the changed region (`mark_region_dirty`); the
   region compositor rewrites those rows of the composite directly
-  (row-sliced, premultiplied straight into the cairo surface) plus
-  the active thumbnail (~3ms motion frames at 4K now; 64px brush
-  ~2.4ms; full 1080p frame ~2ms, 4K ~12-14ms). The canvas
+  (row-sliced, premultiplied straight into the cairo surface, using
+  core `blend_row_lut` + `alpha_lut`, not a separate frontend blend)
+  plus the active thumbnail. Release profile uses `opt-level = 3`
+  (not `"s"`, which halved pixel-loop throughput). Source-over
+  blending uses integer math + a 64-bit reciprocal table and a fast
+  integer lerp path onto opaque pixels (`blend_lerp_opaque`);
+  translucent 4K paste_over over white dropped ~137ms -> ~22ms.
+  Canvas `paint_surface_clipped` clips to the image's on-screen
+  rect. Color picker caches its 184x184 hue ring once and the HSV
+  triangle per hue (no ~1,200 path fills per hover frame).
+  Strokes ~1.5ms motion at 4K; 64px brush ~1.8ms; full 1080p frame
+  ~1.7ms. The canvas
   checkerboard is a cached 20x20 tiled cairo pattern, not per-cell
   rectangles. Full rebuilds only on structural changes (open/
   undo/crop/resize/layers) via `mark_canvas_dirty`. Move Layer
@@ -84,7 +101,13 @@ scaled-CTM stroke, which distorted thickness).
   accounting counts unique history-only buffers. Once trimmed the
   history base is labelled as such. Visibility and focused opacity
   edits are undoable (opacity coalesced to one step per editing
-  session). Flood fill is scanline/span based (4K fill ~31ms).
+  session). Flood fill is scanline/span based (~25ms at 4K) and
+  returns its changed `IRect` (empty = unchanged); Fill skips
+  no-op `seed == color` before pushing history and marks only the
+  filled bounds. Layer visibility/opacity dirty only the active
+  layer's `canvas_rect()`, not the whole canvas. `merge_down` bakes
+  the lower layer's opacity into merged pixels (`below.opacity`
+  becomes 1.0) and blends in place when top fits inside below.
   Selection copy composites only the selected rect
   (`Document::composite_region`). Per-frame UI allocations are cut
   (cached menus/title/status/option/id tables; history labels are
@@ -102,8 +125,9 @@ scaled-CTM stroke, which distorted thickness).
   Qt/Breeze; hand `Pointer` is only for `Ui::link` hyperlinks);
   splitter handles register resize cursors; dialogs
   push Default over the whole window (so the canvas crosshair never
-  leaks through), menus/combos push Default panels + Pointer items
-  after the canvas. Canvas tools: Crosshair for paint/select/picker/
+  leaks through), menus/combos push Default panels after the canvas
+  (`draw_menu_items` also pushes a late Default panel rect).
+  Canvas tools: Crosshair for paint/select/picker/
   shapes, Move for Move Layer, ZoomIn/ZoomOut for Zoom (Alt =
   ZoomOut), Grabbing during pan/Move-Layer drags; color-picker
   wheel/triangle is Crosshair. Cursor is refreshed after redraw too
@@ -113,7 +137,18 @@ scaled-CTM stroke, which distorted thickness).
   open menu on any press outside the menu bar/dropdown *before*
   titlebar/panels/canvas draw, claiming the press so the dismissal
   doesn't activate whatever is underneath (Waypad parity; item
-  clicks inside the dropdown still run and close the menu).
+  clicks inside the dropdown still run and close the menu). Combos:
+  `draw_frame` calls `waygui::Ui::block_open_combo` before canvas
+  input (and after dialog draw) to pre-register the dropdown block
+  rect, swallow outside presses to dismiss the list, and close on
+  Escape; opening a menu closes combos and vice versa; dialog
+  rising-edge closes background combos. Modal dialogs close on
+  Escape regardless of field focus and clear `ui.focus` on close.
+  `waygui::UiState::on_press` clears `focus` (text fields re-claim
+  it on their own press) so dialog buttons/tool rows/canvas clicks
+  never leave dangling text focus that swallows shortcuts.
+  `waygui` caches text `measure` widths and font extents (bounded
+  8k strings, invalidated on font override tag change).
 - New Image dialog: when the clipboard holds an image, Width/Height
   default to its shadow-trimmed visible size (so a following paste
   fits with no overflow prompt); a Preset dropdown offers standard
@@ -125,6 +160,26 @@ scaled-CTM stroke, which distorted thickness).
   an image file fits to the window on first layout. When the window
   viewport changes (maximize/restore/resize), the canvas recentres at
   the current zoom instead of staying anchored to the old offset.
+- Input batching / Wayland loop: `canvas_pointer` starts drags at
+  `ui.st.press` coords (not latest pointer), runs drag continuation
+  on release even when `left_down` is already false, and handles
+  Press+Release in one frame so batched events never drop clicks or
+  final stroke/shape segments. Undo/Redo are guarded while
+  `self.drag` is active (`commit_shape` and drag release call
+  `mark_dirty` so toolbar Undo/History refresh on a follow-up frame).
+  `wl_buffer::Release` never redraws re-entrantly; it only marks
+  dirty when `pending_redraw || dirty`, `redraw` clears `dirty` when
+  deferring on busy buffers, and the main loop polls with timeout 0
+  while dirty and flushes `conn` after `surface.commit()`.
+  Clipboard: publishing text clears `clipboard_png` (and image copy
+  clears `clipboard_text`); `own_cache_usable` also checks offer
+  image MIMEs; `Cancelled` only destroys `data_source` if it
+  matches the event's source. Clipboard receive reads until pipe
+  EOF or overall deadline and discards incomplete transfers (no
+  50ms idle abort). File drops go through `request_open_path`
+  (dirty-confirm prompt, ignored while a modal dialog is open).
+  Image decode enforces 16384x16384 strict limits; `save_raster`
+  writes a sibling temp file and renames atomically.
 
 ## Build / test / run
 

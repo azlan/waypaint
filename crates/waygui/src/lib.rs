@@ -195,6 +195,10 @@ pub struct UiState {
     /// Combo dropdown registered by `combo()` this frame, drawn
     /// late by `combo_overlay()`: (id, header rect, options, current).
     pub combo_overlay: Option<(String, Rect, Vec<String>, String)>,
+    /// Last laid-out open combo dropdown rect, retained across frames
+    /// so `block_open_combo` can block/dismiss it before widgets/canvas
+    /// process input even though the list is drawn late.
+    last_combo_list: Option<(String, Rect)>,
     pub block_rects: Vec<Rect>,
     /// Caret rects drawn this frame (even when the caret is hidden):
     /// a blink-only repaint patches the band covering these.
@@ -228,6 +232,16 @@ pub struct UiState {
     /// forces glyph re-shaping; reusing one object keeps the glyph
     /// cache warm.
     font_cache: std::cell::RefCell<HashMap<(u8, u64), cairo::ScaledFont>>,
+    /// Text width cache keyed by string (zero-allocation `&str` lookup
+    /// on hit); per string a short list of (font key, width) entries.
+    /// Avoids repeated Cairo `text_extents` FFI/shaping on the same
+    /// menu/toolbar/label strings every frame.
+    measure_cache: std::cell::RefCell<HashMap<String, Vec<((u8, u64), f64)>>>,
+    /// Cached (height, ascent) per effective (font kind, size bits).
+    font_ext_cache: std::cell::RefCell<HashMap<(u8, u64), (f64, f64)>>,
+    /// Font override signature for invalidating the two metric caches
+    /// when the user switches editor font family/size at runtime.
+    metrics_font_tag: std::cell::RefCell<(String, u64, bool)>,
     /// Text copied with Ctrl+C/X in a field (drained by the app).
     pub clipboard_out: Option<String>,
     /// Field id requesting a paste (Ctrl+V in a field).
@@ -242,6 +256,11 @@ impl UiState {
         Self::default()
     }
     pub fn on_press(&mut self, x: f64, y: f64) {
+        // Pressing outside a text field moves focus away from any
+        // previously focused field; text fields re-claim focus via
+        // `claim_press` on their own rect. Prevents stale dialog
+        // focus from swallowing global keyboard shortcuts later.
+        self.focus = None;
         self.press = Some((x, y));
         self.press_claimed = false;
         // A new press starts a new gesture: a widget left active by a
@@ -578,20 +597,70 @@ impl<'a> Ui<'a> {
     }
 
     pub fn measure(&self, s: &str, kind: FontKind, size: f64) -> f64 {
+        let sz = match kind {
+            FontKind::Mono | FontKind::MonoBold if self.st.font_size > 0.0 => self.st.font_size,
+            _ => size,
+        };
+        let fkey = (kind as u8, sz.to_bits());
+        self.check_metrics_tag();
+        if let Some(entries) = self.st.measure_cache.borrow().get(s) {
+            if let Some((_, w)) = entries.iter().find(|(k, _)| *k == fkey) {
+                return *w;
+            }
+        }
         self.set_font(kind, size);
-        self.ctx
+        let w = self
+            .ctx
             .text_extents(&Self::cairo_safe(s))
             .map(|e| e.x_advance())
-            .unwrap_or(0.0)
+            .unwrap_or(0.0);
+        let mut cache = self.st.measure_cache.borrow_mut();
+        // Bound memory for apps measuring arbitrary document strings.
+        if cache.len() >= 8192 {
+            cache.clear();
+        }
+        cache.entry(s.to_string()).or_default().push((fkey, w));
+        w
     }
 
     /// Height of the font's line box (for row metrics).
     pub fn text_height(&self, kind: FontKind, size: f64) -> f64 {
+        self.font_metrics(kind, size).0
+    }
+
+    /// Cached (height, ascent) for a font/size pair.
+    fn font_metrics(&self, kind: FontKind, size: f64) -> (f64, f64) {
+        let sz = match kind {
+            FontKind::Mono | FontKind::MonoBold if self.st.font_size > 0.0 => self.st.font_size,
+            _ => size,
+        };
+        let key = (kind as u8, sz.to_bits());
+        self.check_metrics_tag();
+        if let Some(v) = self.st.font_ext_cache.borrow().get(&key) {
+            return *v;
+        }
         self.set_font(kind, size);
-        self.ctx
+        let v = self
+            .ctx
             .font_extents()
-            .map(|e| e.height())
-            .unwrap_or(size * 1.38)
+            .map(|e| (e.height(), e.ascent()))
+            .unwrap_or((size * 1.38, size * 1.08));
+        self.st.font_ext_cache.borrow_mut().insert(key, v);
+        v
+    }
+
+    fn check_metrics_tag(&self) {
+        let tag = (
+            self.st.font_family.clone(),
+            self.st.font_size.to_bits(),
+            self.st.font_face.is_some(),
+        );
+        let mut cur = self.st.metrics_font_tag.borrow_mut();
+        if *cur != tag {
+            self.st.measure_cache.borrow_mut().clear();
+            self.st.font_ext_cache.borrow_mut().clear();
+            *cur = tag;
+        }
     }
 
     pub fn fill(&self, r: Rect, rgb: Rgb) {
@@ -710,11 +779,7 @@ impl<'a> Ui<'a> {
     /// inside a widget rect.
     pub fn text(&self, x: f64, y: f64, s: &str, kind: FontKind, size: f64, rgb: Rgb) {
         self.set_font(kind, size);
-        let asc = self
-            .ctx
-            .font_extents()
-            .map(|e| e.ascent())
-            .unwrap_or(size * 1.08);
+        let asc = self.font_metrics(kind, size).1;
         self.ctx.set_source_rgb(rgb.0, rgb.1, rgb.2);
         self.ctx.move_to(x, y + asc);
         let _ = self.ctx.show_text(&Self::cairo_safe(s));
@@ -724,12 +789,7 @@ impl<'a> Ui<'a> {
     /// (measured height, e.g. 18px at 13px font size, not a
     /// hardcoded 16) inside `r`, for use with `text()`.
     pub fn line_top(&self, r: Rect, size: f64) -> f64 {
-        self.set_font(FontKind::Sans, size);
-        let h = self
-            .ctx
-            .font_extents()
-            .map(|e| e.height())
-            .unwrap_or(size * 1.38);
+        let h = self.font_metrics(FontKind::Sans, size).0;
         r.y + (r.h - h) / 2.0
     }
 
@@ -1117,7 +1177,10 @@ impl<'a> Ui<'a> {
                         idx = next_char_boundary(value, idx);
                     }
                 }
-                let st = self.st.fields.entry(id.to_string()).or_default();
+                if !self.st.fields.contains_key(id) {
+                    self.st.fields.insert(id.to_string(), FieldState::default());
+                }
+                let st = self.st.fields.get_mut(id).unwrap();
                 st.cursor = new_cursor;
                 st.anchor = None;
                 self.st.active = None;
@@ -1166,7 +1229,10 @@ impl<'a> Ui<'a> {
             } else {
                 None
             };
-            let st = self.st.fields.entry(id.to_string()).or_default();
+            if !self.st.fields.contains_key(id) {
+                self.st.fields.insert(id.to_string(), FieldState::default());
+            }
+            let st = self.st.fields.get_mut(id).unwrap();
             if st.cursor > value.len() {
                 st.cursor = value.len();
             }
@@ -1338,7 +1404,10 @@ impl<'a> Ui<'a> {
         // draw text with horizontal scrolling to keep cursor visible
         let avail = (r.w - 10.0).max(10.0);
         let (cursor, anchor) = {
-            let st = self.st.fields.entry(id.to_string()).or_default();
+            if !self.st.fields.contains_key(id) {
+                self.st.fields.insert(id.to_string(), FieldState::default());
+            }
+            let st = self.st.fields.get_mut(id).unwrap();
             (st.cursor.min(value.len()), st.anchor)
         };
         let w_before = self.measure(&value[..cursor], FontKind::Sans, 13.0);
@@ -1462,6 +1531,7 @@ impl<'a> Ui<'a> {
 
         if self.released_inside(id, r) {
             self.st.active = None;
+            self.close_menus();
             self.st.open_combo = if is_open { None } else { Some(id.to_string()) };
             self.st.changed = true;
         }
@@ -1542,13 +1612,7 @@ impl<'a> Ui<'a> {
         outcome
     }
 
-    /// Draw the registered combo dropdown (call after dialogs).
-    /// Returns (combo_id, chosen_index) on selection.
-    pub fn combo_overlay(&mut self) -> Option<(String, usize)> {
-        let (id, r, options, current) = self.st.combo_overlay.take()?;
-        if self.st.open_combo.as_deref() != Some(id.as_str()) {
-            return None;
-        }
+    fn combo_list_rect(&self, r: Rect, options: &[String]) -> Rect {
         let item_h = 23.0;
         let list_w = r.w.max(
             options
@@ -1557,14 +1621,67 @@ impl<'a> Ui<'a> {
                 .fold(0.0f64, f64::max)
                 + 24.0,
         );
-        // Floating Breeze list: padded, rounded, shadowed panel
-        // with rounded hover rows (pad 3px around the items).
-        let list = Rect::new(
+        Rect::new(
             r.x,
             r.bottom() + 2.0,
             list_w,
             item_h * options.len() as f64 + 6.0,
-        );
+        )
+    }
+
+    /// Pre-register an open combo dropdown's block rect and dismiss
+    /// it on outside press / Escape. Call after the frame's `combo()` /
+    /// `combo_edit()` headers have run and BEFORE canvas/panels handle
+    /// presses. Without this, dropdown rows drawn by `combo_overlay()`
+    /// overlap the canvas and a click selects the option AND paints on
+    /// the canvas underneath; outside clicks failed to close the list.
+    pub fn block_open_combo(&mut self) {
+        let Some(open_id) = self.st.open_combo.clone() else {
+            return;
+        };
+        let list = match &self.st.combo_overlay {
+            Some((id, r, options, _)) if id == &open_id => {
+                let rect = self.combo_list_rect(*r, options);
+                self.st.last_combo_list = Some((open_id.clone(), rect));
+                rect
+            }
+            _ => match self.st.last_combo_list.as_ref() {
+                Some((id, rect)) if id == &open_id => *rect,
+                _ => return,
+            },
+        };
+        self.block_press(list);
+        self.set_cursor(list, CursorKind::Default);
+        if let Some((px, py)) = self.st.press {
+            if !list.contains(px, py) {
+                self.close_combo();
+                self.st.press_claimed = true;
+                self.st.active = None;
+            }
+        }
+        if self
+            .st
+            .keys
+            .iter()
+            .any(|k| k.sym == xkbcommon::xkb::keysyms::KEY_Escape)
+        {
+            self.st
+                .keys
+                .retain(|k| k.sym != xkbcommon::xkb::keysyms::KEY_Escape);
+            self.close_combo();
+        }
+    }
+
+    /// Draw the registered combo dropdown (call after dialogs).
+    /// Returns (combo_id, chosen_index) on selection.
+    pub fn combo_overlay(&mut self) -> Option<(String, usize)> {
+        let (id, r, options, current) = self.st.combo_overlay.take()?;
+        if self.st.open_combo.as_deref() != Some(id.as_str()) {
+            return None;
+        }
+        let item_h = 23.0;
+        let list = self.combo_list_rect(r, &options);
+        self.st.last_combo_list = Some((id.clone(), list));
         self.block_press(list);
         self.set_cursor(list, CursorKind::Default);
         self.panel_shadow(list, 6.0);
@@ -1653,6 +1770,7 @@ impl<'a> Ui<'a> {
             if let Some((px, py)) = self.st.press {
                 if !self.st.press_claimed && !self.st.modal && r.contains(px, py) {
                     self.st.press_claimed = true;
+                    self.close_combo();
                     self.st.open_menu = if is_open {
                         None
                     } else {
@@ -1827,6 +1945,7 @@ impl<'a> Ui<'a> {
         let pad = 4.0;
         let rect = Rect::new(x, y - 1.0, width + 2.0 * pad, height + 1.0 + 2.0 * pad);
         self.block_press(rect);
+        self.set_cursor(rect, CursorKind::Default);
         self.panel_shadow(rect, 6.0);
         self.fill_rrect(rect, 6.0, self.st.palette.surface);
         self.stroke_rrect(rect, 6.0, self.st.palette.border, 1.0);
@@ -1874,14 +1993,15 @@ impl<'a> Ui<'a> {
         for item in items {
             // Keyboard highlight applies to the active level (top
             // menu or the currently open submenu).
-            let level = path.join("/");
-            let kbd = (path.len() == 1
-                && self.st.open_submenu.is_none()
-                && self.st.menu_sel == Some(idx))
-                || (path.len() > 1
-                    && self.st.submenu_kbd
-                    && self.st.open_submenu.as_deref() == Some(level.as_str())
-                    && self.st.submenu_sel == Some(idx));
+            let kbd = if path.len() == 1 {
+                self.st.open_submenu.is_none() && self.st.menu_sel == Some(idx)
+            } else {
+                // Avoid joining the path String for every item row:
+                // only the highlighted row of the open submenu matches.
+                self.st.submenu_kbd
+                    && self.st.submenu_sel == Some(idx)
+                    && self.st.open_submenu.as_deref() == Some(path.join("/").as_str())
+            };
             idx += 1;
             match item {
                 MenuItem::Separator => {
@@ -2180,6 +2300,103 @@ mod tests {
         ui.begin_frame();
         f(&mut ui);
         ui.end_frame();
+    }
+
+    #[test]
+    fn combo_dropdown_preblocks_canvas_and_dismisses_outside() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 300).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = UiState::new();
+        let options = vec!["4".to_string(), "8".to_string()];
+        st.open_combo = Some("c".to_string());
+        {
+            let mut ui = Ui::new(&ctx, &mut st);
+            ui.begin_frame();
+            ui.combo("c", Rect::new(10.0, 10.0, 60.0, 24.0), "4", &options);
+            ui.block_open_combo();
+            let _ = ui.combo_overlay();
+            ui.end_frame();
+        }
+        assert_eq!(st.open_combo.as_deref(), Some("c"));
+        st.on_press(30.0, 40.0);
+        {
+            let mut ui = Ui::new(&ctx, &mut st);
+            ui.begin_frame();
+            ui.combo("c", Rect::new(10.0, 10.0, 60.0, 24.0), "4", &options);
+            ui.block_open_combo();
+            assert!(ui.st.blocked(30.0, 40.0), "dropdown rect pre-blocks press");
+            let chosen = ui.combo_overlay();
+            assert_eq!(chosen, Some(("c".to_string(), 0)));
+            ui.end_frame();
+        }
+        assert_eq!(st.open_combo, None);
+
+        st.open_combo = Some("c".to_string());
+        st.on_press(200.0, 200.0);
+        {
+            let mut ui = Ui::new(&ctx, &mut st);
+            ui.begin_frame();
+            ui.combo("c", Rect::new(10.0, 10.0, 60.0, 24.0), "4", &options);
+            ui.block_open_combo();
+            assert_eq!(ui.st.open_combo, None, "outside press closes combo");
+            assert!(ui.st.press_claimed, "outside press swallowed");
+            assert!(ui.combo_overlay().is_none(), "closed combo is not drawn");
+            ui.end_frame();
+        }
+    }
+
+    #[test]
+    fn menu_dropdown_pushes_default_cursor_above_canvas() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 300, 300).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = UiState::new();
+        let menus = vec![MenuDef {
+            label: "Edit",
+            items: vec![
+                MenuItem::sep(),
+                MenuItem::action_enabled("Undo", "Ctrl+Z", false),
+            ],
+        }];
+        st.open_menu = Some("Edit".to_string());
+        let mut ui = Ui::new(&ctx, &mut st);
+        ui.begin_frame();
+        ui.set_cursor(Rect::new(0.0, 0.0, 300.0, 300.0), CursorKind::Crosshair);
+        ui.menu_bar(0.0, 0.0, 300.0, &menus);
+        ui.block_open_menu(&menus, 26.0);
+        let _ = ui.menu_dropdown(&menus, 26.0);
+        ui.end_frame();
+        let top_kind = st
+            .cursor_rects
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(5.0, 28.0))
+            .map(|(_, k)| *k);
+        assert_eq!(
+            top_kind,
+            Some(CursorKind::Default),
+            "menu padding masks crosshair"
+        );
+    }
+
+    #[test]
+    fn measure_cache_matches_uncached_extents_and_handles_font_tag_change() {
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 64, 64).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        let mut st = UiState::new();
+        let ui = Ui::new(&ctx, &mut st);
+        for s in ["File", "Open...", "×", "", "long label with spaces 123"] {
+            let direct = {
+                ui.set_font(FontKind::Sans, 13.0);
+                ctx.text_extents(s).unwrap().x_advance()
+            };
+            assert_eq!(ui.measure(s, FontKind::Sans, 13.0), direct);
+            // Second call hits cache and must return the identical value.
+            assert_eq!(ui.measure(s, FontKind::Sans, 13.0), direct);
+        }
+        // Change editor font family -> tag mismatch clears caches cleanly.
+        ui.st.font_family = "Serif".to_string();
+        let _ = ui.measure("File", FontKind::Mono, 12.0);
+        assert!(st.measure_cache.borrow().len() > 0);
     }
 
     #[test]

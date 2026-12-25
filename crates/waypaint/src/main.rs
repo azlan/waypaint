@@ -278,6 +278,7 @@ pub struct App {
     pub drag_below: Option<cairo::ImageSurface>,
     pub drag_surface: Option<cairo::ImageSurface>,
     pub dialog: Option<Dialog>,
+    pub dialog_open_prev: bool,
     pub status_msg: String,
     pub dark_theme: bool,
     pub repeat: Option<KeyRepeat>,
@@ -400,6 +401,7 @@ impl App {
             drag_below: None,
             drag_surface: None,
             dialog: None,
+            dialog_open_prev: false,
             status_msg: String::new(),
             dark_theme: false,
             repeat: None,
@@ -442,7 +444,7 @@ impl App {
         }
     }
 
-    pub fn tick(&mut self, conn: &Connection, qh: &QueueHandle<Self>) {
+    pub fn tick(&mut self, _conn: &Connection, _qh: &QueueHandle<Self>) {
         if QUIT_SIGNAL.swap(false, std::sync::atomic::Ordering::SeqCst) && self.running {
             self.request_exit();
         }
@@ -565,7 +567,11 @@ impl App {
                 return false;
             }
             if p.busy[0] && p.busy[1] {
+                // Both SHM buffers are with the compositor: record that a
+                // frame is owed and clear `dirty` so the main loop sleeps
+                // in poll until a wl_buffer.Release instead of spinning.
                 self.pending_redraw = true;
+                self.dirty = false;
                 return false;
             }
             if !p.busy[0] {
@@ -624,6 +630,11 @@ impl App {
             bh as i32,
         );
         surface.commit();
+        // Push commit/cursor requests to the compositor immediately
+        // rather than leaving them buffered until the next empty poll.
+        if let Some(conn) = self.conn_stored.clone() {
+            let _ = conn.flush();
+        }
         self.pending_redraw = false;
         // Layout/cursor hit-rects may have changed this frame (dialog
         // opened, combo overlay, tool switch) under a stationary
@@ -766,6 +777,9 @@ impl App {
 
     pub fn set_clipboard_text(&mut self, qh: &QueueHandle<Self>, text: String) {
         self.clipboard_text = text;
+        // The new owned source publishes text only: the old PNG must
+        // not stay cached as "our clipboard image" (stale image Paste).
+        self.clipboard_png.clear();
         self.own_clipboard = true;
         let (Some(mgr), Some(dev)) = (self.data_manager.as_ref(), self.data_device.as_ref()) else {
             return;
@@ -815,9 +829,14 @@ impl App {
     /// (no Wayland round-trip needed; see `clipboard_image`).
     pub fn own_clipboard_image(&self) -> Option<Vec<u8>> {
         let offer_own = self.data_offer.as_ref().map(|(_, _, own)| *own);
+        let offer_img = self
+            .data_offer
+            .as_ref()
+            .map(|(_, mimes, _)| mimes.iter().any(|m| m.starts_with("image/")));
         if own_cache_usable(
             self.own_clipboard,
             offer_own,
+            offer_img,
             !self.clipboard_png.is_empty(),
         ) {
             Some(self.clipboard_png.clone())
@@ -833,9 +852,14 @@ impl App {
     /// and cloning a 4K screenshot's PNG there churned MBs per frame.
     pub fn clipboard_has_image(&self) -> bool {
         let offer_own = self.data_offer.as_ref().map(|(_, _, own)| *own);
+        let offer_img = self
+            .data_offer
+            .as_ref()
+            .map(|(_, mimes, _)| mimes.iter().any(|m| m.starts_with("image/")));
         own_cache_usable(
             self.own_clipboard,
             offer_own,
+            offer_img,
             !self.clipboard_png.is_empty(),
         ) || self
             .data_offer
@@ -892,7 +916,7 @@ impl App {
         let mut rd = unsafe { File::from_raw_fd(fds[0]) };
         let mut out = Vec::new();
         let mut buf = [0u8; 8192];
-        let mut idle = 0;
+        let mut eof = false;
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         loop {
             if Instant::now() >= deadline {
@@ -905,24 +929,27 @@ impl App {
             };
             let r = unsafe { libc::poll(&mut pfd, 1, 10) };
             if r > 0 {
-                idle = 0;
                 match rd.read(&mut buf) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
                     Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => break,
                 }
             } else {
-                idle += 1;
-                if idle > 5 {
-                    break;
-                }
+                // Keep our data_source Send requests flowing while we
+                // wait for a slow clipboard owner; only the overall
+                // deadline bounds the transfer (no 50ms idle abort that
+                // returned half-written PNGs).
                 let _ = conn.flush();
             }
         }
-        if out.is_empty() {
-            None
-        } else {
+        if eof && !out.is_empty() {
             Some(out)
+        } else {
+            None
         }
     }
 
@@ -1069,8 +1096,14 @@ extern "C" fn handle_quit_signal(_sig: i32) {
 /// a present offer is authoritative (its `own` flag), the
 /// `own_clipboard` flag only covers the window before the
 /// Selection event for our offer has been dispatched.
-fn own_cache_usable(own_flag: bool, offer_own: Option<bool>, cache_nonempty: bool) -> bool {
+fn own_cache_usable(
+    own_flag: bool,
+    offer_own: Option<bool>,
+    offer_has_image: Option<bool>,
+    cache_nonempty: bool,
+) -> bool {
     cache_nonempty
+        && offer_has_image != Some(false)
         && match offer_own {
             Some(true) => true,
             Some(false) => false,
@@ -1278,7 +1311,7 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
         event: wl_buffer::Event,
         idx: &usize,
         _: &Connection,
-        qh: &QueueHandle<Self>,
+        _: &QueueHandle<Self>,
     ) {
         if let wl_buffer::Event::Release = event {
             if let Some(p) = state.pool.as_mut() {
@@ -1287,7 +1320,12 @@ impl Dispatch<wl_buffer::WlBuffer, usize> for App {
                 }
             }
             if state.pending_redraw || state.dirty {
-                state.redraw(qh);
+                // Defer the draw to the main loop so we don't draw
+                // mid-dispatch (and possibly again for later events in
+                // the same batch). Clearing `dirty` in redraw's defer
+                // path means this schedules exactly one redraw.
+                state.pending_redraw = false;
+                state.mark_dirty();
             }
         }
     }
@@ -1392,8 +1430,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
         _: &wl_keyboard::WlKeyboard,
         event: wl_keyboard::Event,
         _: &(),
-        conn: &Connection,
-        qh: &QueueHandle<Self>,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
     ) {
         match event {
             wl_keyboard::Event::Keymap { format, fd, size } => {
@@ -1467,9 +1505,17 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     let m = kbd.state.serialize_mods(
                         STATE_MODS_DEPRESSED | STATE_MODS_LATCHED | STATE_MODS_LOCKED,
                     );
-                    state.shift_down = kbd.shift_mask != 0 && m & kbd.shift_mask != 0;
-                    state.ctrl_down = kbd.ctrl_mask != 0 && m & kbd.ctrl_mask != 0;
-                    state.alt_down = kbd.alt_mask != 0 && m & kbd.alt_mask != 0;
+                    let shift = kbd.shift_mask != 0 && m & kbd.shift_mask != 0;
+                    let ctrl = kbd.ctrl_mask != 0 && m & kbd.ctrl_mask != 0;
+                    let alt = kbd.alt_mask != 0 && m & kbd.alt_mask != 0;
+                    if (shift, ctrl, alt) != (state.shift_down, state.ctrl_down, state.alt_down) {
+                        state.shift_down = shift;
+                        state.ctrl_down = ctrl;
+                        state.alt_down = alt;
+                        // Refresh tool cursors (e.g. ZoomIn <-> ZoomOut
+                        // with Alt on the Zoom tool) even without motion.
+                        state.mark_dirty();
+                    }
                 }
             }
             wl_keyboard::Event::Key {
@@ -1511,7 +1557,13 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                     } else {
                         state.repeat = None;
                     }
-                    if state.ui.focus.is_some() {
+                    let modal_escape =
+                        state.dialog.is_some() && (raw == xkbcommon::xkb::keysyms::KEY_Escape);
+                    let menu_key = state.ui.open_menu.is_some() && !ctrl;
+                    if modal_escape || menu_key {
+                        state.ui.focus = None;
+                        state.on_key(raw, ctrl, shift, alt, &utf8);
+                    } else if state.ui.focus.is_some() {
                         // File chords stay global while a field owns
                         // the keyboard; everything else types into it.
                         use xkbcommon::xkb::keysyms::*;
@@ -1579,6 +1631,12 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
             }
             wl_pointer::Event::Leave { .. } => {
                 state.pointer_inside = false;
+                if !state.left_down && state.drag.is_none() {
+                    // Clear hover state/brush ring/status coords when the
+                    // pointer exits the window (keep position mid-drag).
+                    state.ui.pointer = (-1.0, -1.0);
+                    state.mark_dirty();
+                }
             }
             wl_pointer::Event::Motion {
                 surface_x,
@@ -1638,7 +1696,10 @@ impl Dispatch<wl_pointer::WlPointer, ()> for App {
                     if steps != 0 {
                         state.ui.wheel_y_acc -= steps as f64;
                         let (x, y) = state.ui.pointer;
-                        if state.ctrl_down && state.canvas_rect.contains(x, y) {
+                        if state.ctrl_down
+                            && state.dialog.is_none()
+                            && state.canvas_rect.contains(x, y)
+                        {
                             state.zoom_at_pointer(x, y, if steps > 0 { 0.9 } else { 1.111111 });
                         } else if state.canvas_rect.contains(x, y) && state.dialog.is_none() {
                             state.pan.1 -= steps as f64 * 48.0;
@@ -1721,7 +1782,7 @@ impl Dispatch<wl_data_device::WlDataDevice, ()> for App {
                             let text = String::from_utf8_lossy(&bytes);
                             let paths = app::parse_uri_list(&text);
                             if let Some(p) = paths.into_iter().next() {
-                                state.open_path(p);
+                                state.request_open_path(p);
                             }
                         }
                     }
@@ -1797,7 +1858,7 @@ impl Dispatch<wl_data_offer::WlDataOffer, ()> for App {
 impl Dispatch<wl_data_source::WlDataSource, ()> for App {
     fn event(
         state: &mut Self,
-        _: &wl_data_source::WlDataSource,
+        source: &wl_data_source::WlDataSource,
         event: wl_data_source::Event,
         _: &(),
         _: &Connection,
@@ -1825,10 +1886,17 @@ impl Dispatch<wl_data_source::WlDataSource, ()> for App {
                 }
             }
             wl_data_source::Event::Cancelled => {
-                if let Some(old) = state.data_source.take() {
-                    old.destroy();
+                // A delayed Cancelled from an older replaced source must
+                // not destroy the newly published clipboard source.
+                let is_current = state.data_source.as_ref().is_some_and(|cur| cur == source);
+                if is_current {
+                    if let Some(old) = state.data_source.take() {
+                        old.destroy();
+                    }
+                    state.own_clipboard = false;
+                } else {
+                    source.destroy();
                 }
-                state.own_clipboard = false;
             }
             _ => {}
         }
@@ -1901,8 +1969,8 @@ static QUIT_SIGNAL_ONCE: std::sync::Once = std::sync::Once::new();
 
 fn main() {
     QUIT_SIGNAL_ONCE.call_once(|| unsafe {
-        libc::signal(libc::SIGTERM, handle_quit_signal as usize);
-        libc::signal(libc::SIGINT, handle_quit_signal as usize);
+        libc::signal(libc::SIGTERM, handle_quit_signal as *const () as usize);
+        libc::signal(libc::SIGINT, handle_quit_signal as *const () as usize);
     });
     let mut initial: Option<PathBuf> = None;
     for arg in std::env::args().skip(1) {
@@ -1953,22 +2021,19 @@ fn main() {
         .expect("failed to initialize Wayland surface");
     app.maybe_init_xdg_surface(&qh);
 
-    let mut immediate = true;
     while app.running {
-        if app.dirty {
+        if app.dirty || app.pending_redraw {
             app.redraw(&qh);
         }
-        if app.dirty && immediate {
-            immediate = false;
-            continue;
-        }
-        let timeout = app.next_timeout_ms();
+        // If draw_frame requested a follow-up frame (widget state
+        // changed after its section drew), don't block in poll(-1):
+        // poll with timeout 0 processes queued input and returns.
+        let timeout = if app.dirty { 0 } else { app.next_timeout_ms() };
         if let Err(e) = dispatch_timed(&mut event_queue, &mut app, timeout) {
             eprintln!("waypaint: Wayland error: {e}");
             break;
         }
         app.tick(&conn, &qh);
-        immediate = true;
     }
 }
 
@@ -2048,11 +2113,14 @@ mod tests {
         // intermediate null Selection event that cleared the
         // own flag; the following own offer must still enable
         // the cache (offer is authoritative when present).
-        assert!(own_cache_usable(false, Some(true), true));
-        assert!(own_cache_usable(true, Some(true), true));
-        assert!(own_cache_usable(true, None, true));
-        assert!(!own_cache_usable(true, Some(false), true));
-        assert!(!own_cache_usable(false, None, true));
-        assert!(!own_cache_usable(true, Some(true), false));
+        assert!(own_cache_usable(false, Some(true), Some(true), true));
+        assert!(own_cache_usable(true, Some(true), Some(true), true));
+        assert!(own_cache_usable(true, None, None, true));
+        assert!(!own_cache_usable(true, Some(false), Some(true), true));
+        assert!(!own_cache_usable(false, None, Some(true), true));
+        assert!(!own_cache_usable(true, Some(true), Some(true), false));
+        // Own text offer advertising only text mimes must never use
+        // the cached PNG even before clipboard_png is cleared.
+        assert!(!own_cache_usable(true, Some(true), Some(false), true));
     }
 }

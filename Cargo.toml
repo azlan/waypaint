@@ -12,7 +12,7 @@ waygui = { path = "crates/waygui" }
 waypaint-core = { path = "crates/waypaint-core" }
 
 [profile.release]
-opt-level = "s"
+opt-level = 3
 strip = true
 lto = true
 codegen-units = 1

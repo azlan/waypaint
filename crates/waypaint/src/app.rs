@@ -16,8 +16,9 @@ use waygui::{
     PALETTE_DARK, PALETTE_LIGHT,
 };
 use waypaint_core::{
-    blend_over, ellipse_shape, flood_fill, rect_shape, scale_alpha, stamp, stamp_erase,
-    trim_transparent, Color, Document, IRect, Raster, ShapeMode, TRANSPARENT, WHITE,
+    alpha_lut, blend_over, blend_row_lut, ellipse_shape, flood_fill, rect_shape, scale_alpha,
+    stamp, stamp_erase, trim_transparent, Color, Document, IRect, Raster, ShapeMode, TRANSPARENT,
+    WHITE,
 };
 use xkbcommon::xkb::keysyms::*;
 
@@ -268,50 +269,6 @@ pub fn parse_uri_list(text: &str) -> Vec<PathBuf> {
 }
 
 /// Straight RGBA pixels -> premultiplied cairo ARgb32 surface.
-/// Blend a straight-RGBA source row over a straight-RGBA accumulator
-/// row (source-over), optionally scaling source alpha by opacity.
-fn blend_row_over(dst: &mut [u8], src: &[u8], opacity: Option<f64>) {
-    match opacity {
-        None => {
-            // Fast path: fully opaque source row (common for
-            // screenshot layers).
-            if src.chunks_exact(4).all(|s| s[3] == 255) {
-                dst.copy_from_slice(src);
-                return;
-            }
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                let sa = s[3];
-                if sa == 0 {
-                    continue;
-                }
-                if sa == 255 || d[3] == 0 {
-                    d.copy_from_slice(s);
-                } else {
-                    let out = blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], sa]);
-                    d.copy_from_slice(&out);
-                }
-            }
-        }
-        Some(f) => {
-            for (d, s) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-                if s[3] == 0 {
-                    continue;
-                }
-                let a = (s[3] as f64 * f).round() as u8;
-                if a == 0 {
-                    continue;
-                }
-                if a == 255 || d[3] == 0 {
-                    d.copy_from_slice(&[s[0], s[1], s[2], a]);
-                } else {
-                    let out = blend_over([d[0], d[1], d[2], d[3]], [s[0], s[1], s[2], a]);
-                    d.copy_from_slice(&out);
-                }
-            }
-        }
-    }
-}
-
 /// Rewrite `region` of the cached composite cairo surface directly
 /// from the document layers (straight RGBA -> premultiplied ARgb32).
 /// Row-sliced per visible layer: used for dirty-region updates
@@ -332,13 +289,24 @@ fn composite_region_to_surface(
     }
     let cols = (x1 - x0) as usize;
     let stride = surf.stride().max(0) as usize;
+    let luts: Vec<Option<[u8; 256]>> = doc
+        .layers
+        .iter()
+        .map(|l| {
+            if l.opacity >= 1.0 {
+                None
+            } else {
+                Some(alpha_lut(l.opacity))
+            }
+        })
+        .collect();
     {
         let Ok(mut data) = surf.data() else { return };
         let d: &mut [u8] = &mut data;
         let mut acc = vec![0u8; cols * 4];
         for y in y0..y1 {
             acc.fill(0);
-            for layer in &doc.layers {
+            for (li, layer) in doc.layers.iter().enumerate() {
                 if !layer.visible {
                     continue;
                 }
@@ -357,11 +325,7 @@ fn composite_region_to_surface(
                 let srow = &layer.raster.px[row_off..row_off + n * 4];
                 let dst_off = (lx0 - x0) as usize * 4;
                 let arow = &mut acc[dst_off..dst_off + n * 4];
-                if layer.opacity >= 1.0 {
-                    blend_row_over(arow, srow, None);
-                } else {
-                    blend_row_over(arow, srow, Some(layer.opacity.clamp(0.0, 1.0)));
-                }
+                blend_row_lut(arow, srow, luts[li].as_ref());
             }
             let di = y as usize * stride + x0 as usize * 4;
             let drow = &mut d[di..di + cols * 4];
@@ -737,16 +701,158 @@ fn paint_surface_clipped(
     y: f64,
     zoom: f64,
 ) {
+    // Only paint the intersection of the viewport clip and the
+    // image's on-screen rect: `paint()` with an EXTEND_NONE pattern
+    // otherwise blends over the entire canvas viewport every frame.
+    let dest = Rect::new(
+        x,
+        y,
+        surf.width().max(1) as f64 * zoom,
+        surf.height().max(1) as f64 * zoom,
+    );
+    let c = intersect_rect(clip, dest);
+    if c.w <= 0.0 || c.h <= 0.0 {
+        return;
+    }
     let _ = ctx.save();
-    ctx.rectangle(clip.x, clip.y, clip.w, clip.h);
+    ctx.rectangle(c.x, c.y, c.w, c.h);
     let _ = ctx.clip();
     ctx.translate(x, y);
     ctx.scale(zoom, zoom);
     let pat = cairo::SurfacePattern::create(surf);
     pat.set_filter(cairo::Filter::Nearest);
     let _ = ctx.set_source(&pat);
-    let _ = ctx.paint();
+    ctx.rectangle(
+        0.0,
+        0.0,
+        surf.width().max(1) as f64,
+        surf.height().max(1) as f64,
+    );
+    let _ = ctx.fill();
     let _ = ctx.restore();
+}
+
+thread_local! {
+    static PICKER_RING: std::cell::RefCell<Option<cairo::ImageSurface>> =
+        const { std::cell::RefCell::new(None) };
+    static PICKER_TRI: std::cell::RefCell<Option<(u64, cairo::ImageSurface)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+fn render_hue_triangle(ctx: &cairo::Context, tri: [(f64, f64); 3], h: f64) {
+    let hue_rgb = hsv_to_rgb(h, 1.0, 1.0);
+    let n = 32i32;
+    let pt = |i: i32, j: i32| -> (f64, f64) {
+        (
+            tri[0].0
+                + (tri[1].0 - tri[0].0) * i as f64 / n as f64
+                + (tri[2].0 - tri[0].0) * j as f64 / n as f64,
+            tri[0].1
+                + (tri[1].1 - tri[0].1) * i as f64 / n as f64
+                + (tri[2].1 - tri[0].1) * j as f64 / n as f64,
+        )
+    };
+    let wgt = |i: i32, j: i32| -> (f64, f64) {
+        // (hue, white) weights at centroid; black weight contributes nothing.
+        let nn = n as f64;
+        (i as f64 / nn, j as f64 / nn)
+    };
+    let _ = ctx.save();
+    ctx.new_path();
+    ctx.move_to(tri[0].0, tri[0].1);
+    ctx.line_to(tri[1].0, tri[1].1);
+    ctx.line_to(tri[2].0, tri[2].1);
+    ctx.close_path();
+    let _ = ctx.clip();
+    for i in 0..n {
+        for j in 0..(n - i) {
+            let cells: &[[(i32, i32); 3]] = if i + j + 1 < n {
+                &[
+                    [(i, j), (i + 1, j), (i, j + 1)],
+                    [(i + 1, j), (i + 1, j + 1), (i, j + 1)],
+                ]
+            } else {
+                &[[(i, j), (i + 1, j), (i, j + 1)]]
+            };
+            for pts in cells {
+                let (mut wh, mut ww) = (0.0, 0.0);
+                for &(i, j) in pts {
+                    let (hh, w) = wgt(i, j);
+                    wh += hh / 3.0;
+                    ww += w / 3.0;
+                }
+                ctx.set_source_rgb(
+                    wh * hue_rgb.0 + ww,
+                    wh * hue_rgb.1 + ww,
+                    wh * hue_rgb.2 + ww,
+                );
+                ctx.new_path();
+                let (x0, y0) = pt(pts[0].0, pts[0].1);
+                ctx.move_to(x0, y0);
+                for &(i, j) in &pts[1..] {
+                    let (x, y) = pt(i, j);
+                    ctx.line_to(x, y);
+                }
+                ctx.close_path();
+                let _ = ctx.fill();
+            }
+        }
+    }
+    let _ = ctx.restore();
+}
+
+/// 184x184 cached hue ring (drawn once per thread instead of 180
+/// annular sector fills on every picker frame).
+fn picker_ring_surface() -> cairo::ImageSurface {
+    PICKER_RING.with(|cell| {
+        if let Some(s) = cell.borrow().as_ref() {
+            return s.clone();
+        }
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 184, 184).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            let (cx, cy, r_out, r_in) = (92.0, 92.0, 84.0, 66.0);
+            for d in 0..180 {
+                let hd = d as f64 * 2.0;
+                let col = hsv_to_color(hd + 1.0, 1.0, 1.0, 255);
+                ctx.set_source_rgb(
+                    col[0] as f64 / 255.0,
+                    col[1] as f64 / 255.0,
+                    col[2] as f64 / 255.0,
+                );
+                let (a0, a1) = (-(hd + 2.0).to_radians(), -hd.to_radians());
+                ctx.new_path();
+                ctx.arc(cx, cy, r_out, a0, a1);
+                ctx.arc_negative(cx, cy, r_in, a1, a0);
+                ctx.close_path();
+                let _ = ctx.fill();
+            }
+        }
+        surf.mark_dirty();
+        cell.borrow_mut().replace(surf.clone());
+        surf
+    })
+}
+
+/// 184x184 HSV gradient triangle for hue `h`, rebuilt only when the
+/// hue changes (instead of 1,024 path fills on every mouse move).
+fn picker_tri_surface(h: f64, r: [(f64, f64); 3]) -> cairo::ImageSurface {
+    let key = h.to_bits();
+    PICKER_TRI.with(|cell| {
+        if let Some((k, s)) = cell.borrow().as_ref() {
+            if *k == key {
+                return s.clone();
+            }
+        }
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 184, 184).unwrap();
+        {
+            let ctx = cairo::Context::new(&surf).unwrap();
+            render_hue_triangle(&ctx, r, h);
+        }
+        surf.mark_dirty();
+        cell.borrow_mut().replace((key, surf.clone()));
+        surf
+    })
 }
 
 fn panel_header(ui: &Ui, rect: Rect, text: &str) {
@@ -974,6 +1080,9 @@ impl App {
     fn reset_view_after_doc_change(&mut self) {
         self.selection = None;
         self.drag = None;
+        self.drag_orig = None;
+        self.drag_below = None;
+        self.drag_surface = None;
         self.history_seen = -1;
         self.layers_scroll = 0.0;
         self.history_scroll = 0.0;
@@ -988,6 +1097,9 @@ impl App {
         }
         self.tool = t;
         self.drag = None;
+        self.drag_orig = None;
+        self.drag_below = None;
+        self.drag_surface = None;
     }
 
     fn active_color(&self) -> Color {
@@ -1106,7 +1218,7 @@ impl App {
             None => true,
         };
         if stale {
-            let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 20, 20)
+            let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 20, 20)
                 .expect("checker surface");
             {
                 let ctx = cairo::Context::new(&surf).expect("checker ctx");
@@ -1233,9 +1345,7 @@ impl App {
         let mut dialog_taken = self.dialog.take();
         let dialog_open = dialog_taken.is_some();
         let mut dialog_closed = false;
-        let mut ui_changed = false;
-        let mut combo_pick: Option<(String, usize)> = None;
-        {
+        let (ui_changed, combo_pick) = {
             let mut ui = Ui::new(ctx, &mut ui_state);
             ui.begin_frame();
             ui.st.modal = dialog_open;
@@ -1311,6 +1421,16 @@ impl App {
             );
             self.draw_tools_panel(&mut ui, tools_rect);
             self.draw_right_panels(&mut ui, right_rect, &mut actions);
+            // Pre-block open combo dropdowns (and dismiss outside press)
+            // before canvas_pointer runs so option clicks over the
+            // canvas don't paint on it.
+            // On opening a modal dialog close any background combo
+            // (without clobbering a combo inside the dialog itself).
+            if dialog_open && !self.dialog_open_prev {
+                ui.st.open_combo = None;
+            }
+            self.dialog_open_prev = dialog_open;
+            ui.block_open_combo();
             self.draw_canvas(&mut ui, canvas_rect);
             self.draw_status_bar(&mut ui, Rect::new(0.0, status_y, w, STATUS_H), title_h);
 
@@ -1324,14 +1444,22 @@ impl App {
                 ui.st.modal = false;
                 let dlg = dialog_taken.as_mut().unwrap();
                 dialog_closed = !self.draw_dialog(&mut ui, dlg, win, &mut actions);
+                ui.st.modal = false;
+                ui.block_open_combo();
             }
-            combo_pick = ui.combo_overlay();
+            let combo_pick = ui.combo_overlay();
             ui.end_frame();
-            ui_changed = ui.st.changed;
-        }
+            (ui.st.changed, combo_pick)
+        };
         self.menus_cache = Some(menus);
         self.ui = ui_state;
         self.dialog = if dialog_closed { None } else { dialog_taken };
+        if dialog_closed {
+            // Dialog buttons use press-activation which never clears
+            // field focus; don't leave a dangling field id focused.
+            self.ui.focus = None;
+            self.mark_dirty();
+        }
         // Apply combo selections after the dialog is restored: the
         // dialog was taken out of `self.dialog` during the draw, so
         // applying inside the frame silently dropped dialog combos
@@ -1838,7 +1966,8 @@ impl App {
         }
         self.doc.push_history("Toggle Layer Visibility");
         self.doc.layers[idx].visible = visible;
-        self.mark_composite_dirty();
+        let r = self.doc.layers[idx].canvas_rect();
+        self.mark_region_dirty((r.x, r.y, r.right(), r.bottom()));
         self.mark_dirty();
     }
 
@@ -1857,7 +1986,8 @@ impl App {
             self.opacity_edit_layer = Some(active);
         }
         self.doc.layers[active].opacity = new_op;
-        self.mark_composite_dirty();
+        let r = self.doc.layers[active].canvas_rect();
+        self.mark_region_dirty((r.x, r.y, r.right(), r.bottom()));
         self.mark_dirty();
     }
 
@@ -2010,12 +2140,21 @@ impl App {
                 },
             );
             // Visibility toggle (right end; excluded from row press).
-            let vis_rect = Rect::new(row.right() - 52.0, row.y + 4.0, 48.0, row.h - 8.0);
+            // Clamp interactive rects to the visible list bottom so a
+            // partially scrolled-off row cannot steal clicks from the
+            // Opacity strip below the Cairo clip.
+            let hit_bottom = list.bottom().min(ry + row_h - 3.0);
+            let vis_rect = Rect::new(
+                row.right() - 52.0,
+                row.y + 4.0,
+                48.0,
+                (hit_bottom - (row.y + 4.0)).max(0.0),
+            );
             let mut v = vis;
             if ui.checkbox(&format!("layer-vis-{idx}"), vis_rect, "Vis", &mut v) {
                 self.set_layer_visibility(idx, v);
             }
-            let click_rect = Rect::new(row.x, row.y, row.w - 56.0, row.h);
+            let click_rect = Rect::new(row.x, row.y, row.w - 56.0, (hit_bottom - row.y).max(0.0));
             if ui.pressed(&format!("layer-row-{idx}"), click_rect) {
                 self.doc.active = idx;
                 self.mark_dirty();
@@ -2349,11 +2488,14 @@ impl App {
         }) = self.drag
         {
             if self.middle_down {
-                self.pan = (
+                let next = (
                     start_pan.0 + (px - start_ptr.0),
                     start_pan.1 + (py - start_ptr.1),
                 );
-                self.mark_dirty();
+                if next != self.pan {
+                    self.pan = next;
+                    self.mark_dirty();
+                }
             } else {
                 self.drag = None;
             }
@@ -2369,57 +2511,82 @@ impl App {
             }
         }
 
-        let press_ok = !modal
-            && !ui.st.press_claimed
-            && !ui.st.blocked(px, py)
-            && ui.st.press.is_some_and(|(x, y)| rect.contains(x, y));
+        let press_pos = ui.st.press.filter(|(x, y)| rect.contains(*x, *y));
+        let press_ok =
+            !modal && !ui.st.press_claimed && press_pos.is_some_and(|(x, y)| !ui.st.blocked(x, y));
         let (ix, iy) = self.screen_to_img(px, py);
-        let in_image = ix >= 0 && iy >= 0 && (ix as u32) < self.doc.w && (iy as u32) < self.doc.h;
+        // Start drags at the press coordinates, not the latest pointer:
+        // when Wayland batches Press+Motion before a frame, `pointer`
+        // has already moved past the click position.
+        let (six, siy) = match press_pos {
+            Some((spx, spy)) => self.screen_to_img(spx, spy),
+            None => (ix, iy),
+        };
+        let start_in_image =
+            six >= 0 && siy >= 0 && (six as u32) < self.doc.w && (siy as u32) < self.doc.h;
+        // When Press and Release both arrive before a frame (a fast
+        // click during a slow frame), `left_down` is already false;
+        // still run the click through start + release.
+        let gesture_active = self.left_down || (press_pos.is_some() && ui.st.release.is_some());
 
         // Start a drag on press.
-        if press_ok && self.drag.is_none() && self.left_down {
+        if press_ok && self.drag.is_none() && gesture_active {
             match self.tool {
                 Tool::Brush => {
                     self.doc.push_history("Brush Stroke");
-                    self.stroke_to(ix, iy, 255, false);
+                    self.stroke_to(six, siy, 255, false);
                     self.drag = Some(Drag::Stroke {
-                        last: (ix, iy),
+                        last: (six, siy),
                         erase: false,
                     });
                 }
                 Tool::Pencil => {
                     self.doc.push_history("Pencil Stroke");
-                    self.stroke_to(ix, iy, 255, true);
+                    self.stroke_to(six, siy, 255, true);
                     self.drag = Some(Drag::Stroke {
-                        last: (ix, iy),
+                        last: (six, siy),
                         erase: false,
                     });
                 }
                 Tool::Eraser => {
                     self.doc.push_history("Eraser Stroke");
-                    self.stroke_to(ix, iy, 255, false);
+                    self.stroke_to(six, siy, 255, false);
                     self.drag = Some(Drag::Stroke {
-                        last: (ix, iy),
+                        last: (six, siy),
                         erase: true,
                     });
                 }
                 Tool::Fill => {
-                    if in_image {
-                        self.doc.push_history("Fill with Color");
+                    if start_in_image {
                         let col = self.primary;
-                        let (lx, ly) = self.to_layer(ix, iy);
-                        let raster = &mut self.doc.active_layer_mut().raster;
-                        flood_fill(raster, lx, ly, col, 0);
-                        // Only the active layer changed: a region
-                        // update (full canvas) is much cheaper than
-                        // recompositing/reconverting every layer.
-                        self.mark_region_dirty((0, 0, self.doc.w as i32, self.doc.h as i32));
-                        self.status_msg = "Filled region".into();
+                        let (lx, ly) = self.to_layer(six, siy);
+                        // Avoid pushing a no-op history entry and
+                        // recompositing the canvas when seed == fill.
+                        let unchanged = self
+                            .doc
+                            .active_layer()
+                            .raster
+                            .get(lx, ly)
+                            .map_or(true, |c| c == col);
+                        if !unchanged {
+                            self.doc.push_history("Fill with Color");
+                            let r = &mut self.doc.active_layer_mut().raster;
+                            let changed = flood_fill(r, lx, ly, col, 0);
+                            if !changed.is_empty() {
+                                self.mark_region_dirty((
+                                    changed.x,
+                                    changed.y,
+                                    changed.right(),
+                                    changed.bottom(),
+                                ));
+                                self.status_msg = "Filled region".into();
+                            }
+                        }
                     }
                 }
                 Tool::Picker => {
-                    if in_image {
-                        if let Some(c) = self.doc.pick(ix, iy) {
+                    if start_in_image {
+                        if let Some(c) = self.doc.pick(six, siy) {
                             if self.shift_down {
                                 self.secondary = c;
                             } else {
@@ -2431,51 +2598,44 @@ impl App {
                                 format!("Picked #{:02X}{:02X}{:02X}", c[0], c[1], c[2]);
                         }
                         self.set_tool(self.prev_tool);
+                        self.mark_dirty();
                     }
                 }
                 Tool::Line | Tool::Rectangle | Tool::Ellipse => {
                     self.drag = Some(Drag::Shape {
-                        start: (ix, iy),
-                        cur: (ix, iy),
+                        start: (six, siy),
+                        cur: (six, siy),
                     });
                 }
                 Tool::Select => {
-                    self.drag = Some(Drag::Select { start: (ix, iy) });
+                    self.drag = Some(Drag::Select { start: (six, siy) });
                     self.selection = None;
                 }
                 Tool::Zoom => {
+                    let (zx, zy) = press_pos.unwrap_or((px, py));
                     let f = if self.alt_down { 1.0 / 1.5 } else { 1.5 };
-                    self.zoom_at_pointer(px, py, f);
+                    self.zoom_at_pointer(zx, zy, f);
                 }
                 Tool::MoveLayer => {
-                    self.doc.push_history("Move Layer");
+                    // History snapshot and full-res drag surfaces are
+                    // deferred until the layer actually moves (a plain
+                    // click must not push a no-op undo step or clear redo).
                     self.drag_orig = Some({
                         let l = self.doc.active_layer();
                         (l.ox, l.oy)
                     });
-                    self.drag = Some(Drag::Move { start: (ix, iy) });
-                    // One-off surface builds for direct-paint drag
-                    // rendering (see draw_canvas).
-                    self.drag_below = Some(raster_to_surface(
-                        &self.doc.composite_excluding(self.doc.active),
-                    ));
-                    let opacity = self.doc.active_layer().opacity;
-                    if opacity < 1.0 {
-                        // Preview must match the committed composite.
-                        let mut scaled = self.doc.active_layer().raster.clone();
-                        scale_alpha(&mut scaled, opacity);
-                        self.drag_surface = Some(raster_to_surface(&scaled));
-                    } else {
-                        self.drag_surface =
-                            Some(raster_to_surface(&self.doc.active_layer().raster));
-                    }
+                    self.drag = Some(Drag::Move { start: (six, siy) });
+                    self.drag_below = None;
+                    self.drag_surface = None;
                 }
             }
         }
 
-        // Continue a drag on motion. (Drag is Copy: snapshot it,
-        // mutate through self, then write the cursor back.)
-        if self.left_down && !press_ok {
+        // Continue an active drag on motion OR on release: when a
+        // Motion+Release pair arrives in one dispatch batch `left_down`
+        // is already false, and the final segment still belongs to the
+        // stroke / shape preview.
+        if !modal && self.drag.is_some() && (self.left_down || ui.st.release.is_some()) {
             match self.drag {
                 Some(Drag::Stroke { last, erase }) => {
                     // Clamp wild excursions so stroke interpolation
@@ -2492,19 +2652,26 @@ impl App {
                         }
                     }
                 }
-                Some(Drag::Shape { .. }) => {
-                    if let Some(Drag::Shape { cur, .. }) = &mut self.drag {
-                        *cur = (ix, iy);
+                Some(Drag::Shape { cur, .. }) => {
+                    if (ix, iy) != cur {
+                        if let Some(Drag::Shape { cur: c, .. }) = &mut self.drag {
+                            *c = (ix, iy);
+                        }
                     }
                 }
                 Some(Drag::Select { start }) => {
-                    let r = IRect::span(start.0, start.1, ix, iy).clamp(self.doc.w, self.doc.h);
-                    self.selection = if r.is_empty() { None } else { Some(r) };
+                    if (ix, iy) != start {
+                        let r = IRect::span(start.0, start.1, ix, iy).clamp(self.doc.w, self.doc.h);
+                        self.selection = if r.is_empty() { None } else { Some(r) };
+                    }
                 }
-                Some(Drag::Move { .. }) => {
+                Some(Drag::Move { start }) => {
                     // No doc mutation during the drag: draw_canvas
                     // paints the cached drag surfaces at the pointer
                     // delta; the offset commits on release below.
+                    if (ix, iy) != start {
+                        self.ensure_move_surfaces();
+                    }
                 }
                 _ => {}
             }
@@ -2519,21 +2686,25 @@ impl App {
                 Some(Drag::Move { start }) => {
                     if let Some((oox, ooy)) = self.drag_orig.take() {
                         let (dx, dy) = (ix - start.0, iy - start.1);
-                        let layer = self.doc.active_layer_mut();
-                        let prev = layer.canvas_rect();
-                        layer.ox = oox + dx;
-                        layer.oy = ooy + dy;
-                        let newr = layer.canvas_rect();
-                        let (ux0, uy0) = (prev.x.min(newr.x), prev.y.min(newr.y));
-                        let (ux1, uy1) = (
-                            prev.right().max(newr.right()),
-                            prev.bottom().max(newr.bottom()),
-                        );
-                        self.mark_region_dirty((ux0, uy0, ux1, uy1));
+                        if dx != 0 || dy != 0 {
+                            self.doc.push_history("Move Layer");
+                            let prev = self.doc.active_layer().canvas_rect();
+                            let layer = self.doc.active_layer_mut();
+                            layer.ox = oox + dx;
+                            layer.oy = ooy + dy;
+                            let newr = layer.canvas_rect();
+                            let (ux0, uy0) = (prev.x.min(newr.x), prev.y.min(newr.y));
+                            let (ux1, uy1) = (
+                                prev.right().max(newr.right()),
+                                prev.bottom().max(newr.bottom()),
+                            );
+                            self.mark_region_dirty((ux0, uy0, ux1, uy1));
+                            self.mark_dirty();
+                            self.status_msg = "Layer moved".into();
+                        }
                     }
                     self.drag_surface = None;
                     self.drag_below = None;
-                    self.status_msg = "Layer moved".into();
                 }
                 Some(Drag::Select { .. }) => {
                     if let Some(s) = self.selection {
@@ -2544,9 +2715,33 @@ impl App {
                                 format!("Selection {}×{} @ {},{}", s.w, s.h, s.x, s.y);
                         }
                     }
+                    self.mark_dirty();
+                }
+                Some(Drag::Stroke { .. }) => {
+                    // History entry was pushed at press; refresh the
+                    // toolbar Undo state and History panel now.
+                    self.mark_dirty();
                 }
                 _ => {}
             }
+        }
+    }
+
+    fn ensure_move_surfaces(&mut self) {
+        if self.drag_below.is_some() && self.drag_surface.is_some() {
+            return;
+        }
+        self.drag_below = Some(raster_to_surface(
+            &self.doc.composite_excluding(self.doc.active),
+        ));
+        let opacity = self.doc.active_layer().opacity;
+        if opacity < 1.0 {
+            // Preview must match the committed composite.
+            let mut scaled = self.doc.active_layer().raster.clone();
+            scale_alpha(&mut scaled, opacity);
+            self.drag_surface = Some(raster_to_surface(&scaled));
+        } else {
+            self.drag_surface = Some(raster_to_surface(&self.doc.active_layer().raster));
         }
     }
 
@@ -2726,6 +2921,7 @@ impl App {
             _ => {}
         }
         self.mark_region_dirty(region);
+        self.mark_dirty();
         self.status_msg = format!("{label} drawn");
     }
 
@@ -3119,22 +3315,14 @@ impl App {
                 let _ = ctx.stroke();
                 let _ = ctx.restore();
 
-                // Hue ring: 180 annular sectors.
-                for d in 0..180 {
-                    let hd = d as f64 * 2.0;
-                    let col = hsv_to_color(hd + 1.0, 1.0, 1.0, 255);
-                    ctx.set_source_rgb(
-                        col[0] as f64 / 255.0,
-                        col[1] as f64 / 255.0,
-                        col[2] as f64 / 255.0,
-                    );
-                    let (a0, a1) = (-(hd + 2.0).to_radians(), -hd.to_radians());
-                    ctx.new_path();
-                    ctx.arc(cx, cy, r_out, a0, a1);
-                    ctx.arc_negative(cx, cy, r_in, a1, a0);
-                    ctx.close_path();
-                    let _ = ctx.fill();
-                }
+                // Hue ring (cached 184x184 surface; one blit per frame).
+                let ring_surf = picker_ring_surface();
+                let _ = ctx.save();
+                let _ = ctx.set_source_surface(&ring_surf, wheel_rect.x, wheel_rect.y);
+                ctx.rectangle(wheel_rect.x, wheel_rect.y, wheel_rect.w, wheel_rect.h);
+                ctx.set_operator(cairo::Operator::Over);
+                let _ = ctx.fill();
+                let _ = ctx.restore();
                 // Ring marker (tick at the current hue).
                 let ang = h.to_radians();
                 let (ca, sa) = (ang.cos(), ang.sin());
@@ -3145,64 +3333,18 @@ impl App {
                 ctx.line_to(cx + (r_out - 3.0) * ca, cy - (r_out - 3.0) * sa);
                 let _ = ctx.stroke();
 
-                // HSV triangle, subdivided solid fills (colour at
-                // each centroid from its barycentric weights).
-                let hue_rgb = hsv_to_rgb(*h, 1.0, 1.0);
-                let n = 32i32;
-                let pt = |i: i32, j: i32| -> (f64, f64) {
-                    (
-                        tri[0].0
-                            + (tri[1].0 - tri[0].0) * i as f64 / n as f64
-                            + (tri[2].0 - tri[0].0) * j as f64 / n as f64,
-                        tri[0].1
-                            + (tri[1].1 - tri[0].1) * i as f64 / n as f64
-                            + (tri[2].1 - tri[0].1) * j as f64 / n as f64,
-                    )
-                };
-                let wgt = |i: i32, j: i32| -> (f64, f64, f64) {
-                    // (black, hue, white) weights at grid point (i,j)
-                    let nn = n as f64;
-                    (1.0 - (i + j) as f64 / nn, i as f64 / nn, j as f64 / nn)
-                };
-                let tri_fill = |ctx: &cairo::Context, pts: [(i32, i32); 3]| {
-                    let (mut wb, mut wh, mut ww) = (0.0, 0.0, 0.0);
-                    for (i, j) in pts {
-                        let (b, hh, w) = wgt(i, j);
-                        wb += b / 3.0;
-                        wh += hh / 3.0;
-                        ww += w / 3.0;
-                    }
-                    let _ = wb; // black weight contributes nothing
-                    ctx.set_source_rgb(
-                        wh * hue_rgb.0 + ww,
-                        wh * hue_rgb.1 + ww,
-                        wh * hue_rgb.2 + ww,
-                    );
-                    ctx.new_path();
-                    let (x0, y0) = pt(pts[0].0, pts[0].1);
-                    ctx.move_to(x0, y0);
-                    for (i, j) in [pts[1], pts[2]] {
-                        let (x, y) = pt(i, j);
-                        ctx.line_to(x, y);
-                    }
-                    ctx.close_path();
-                    let _ = ctx.fill();
-                };
+                // HSV triangle gradient: cached by hue in an 184x184
+                // surface local to `wheel_rect` (zero offset delta).
+                let tri_local = [
+                    (tri[0].0 - wheel_rect.x, tri[0].1 - wheel_rect.y),
+                    (tri[1].0 - wheel_rect.x, tri[1].1 - wheel_rect.y),
+                    (tri[2].0 - wheel_rect.x, tri[2].1 - wheel_rect.y),
+                ];
+                let tri_surf = picker_tri_surface(*h, tri_local);
                 let _ = ctx.save();
-                ctx.new_path();
-                ctx.move_to(tri[0].0, tri[0].1);
-                ctx.line_to(tri[1].0, tri[1].1);
-                ctx.line_to(tri[2].0, tri[2].1);
-                ctx.close_path();
-                let _ = ctx.clip();
-                for i in 0..n {
-                    for j in 0..(n - i) {
-                        tri_fill(ctx, [(i, j), (i + 1, j), (i, j + 1)]);
-                        if i + j + 1 < n {
-                            tri_fill(ctx, [(i + 1, j), (i + 1, j + 1), (i, j + 1)]);
-                        }
-                    }
-                }
+                let _ = ctx.set_source_surface(&tri_surf, wheel_rect.x, wheel_rect.y);
+                let _ = ctx.rectangle(wheel_rect.x, wheel_rect.y, wheel_rect.w, wheel_rect.h);
+                let _ = ctx.fill();
                 let _ = ctx.restore();
                 ctx.new_path();
                 ctx.move_to(tri[0].0, tri[0].1);
@@ -3714,6 +3856,17 @@ impl App {
         }
     }
 
+    /// Open a dropped file path with the same unsaved-changes prompt
+    /// as File > Open (drops must not silently discard dirty edits).
+    pub fn request_open_path(&mut self, path: PathBuf) {
+        if self.dialog.is_some() {
+            return;
+        }
+        if !self.confirm_if_dirty(Pending::OpenPath(path.clone()), "opening an image") {
+            self.open_path(path);
+        }
+    }
+
     pub fn open_path(&mut self, path: PathBuf) {
         match waypaint_core::load_raster(&path) {
             Ok(r) => {
@@ -3847,6 +4000,9 @@ impl App {
             }
             Action::Exit => self.request_exit(),
             Action::Undo => {
+                if self.drag.is_some() {
+                    return;
+                }
                 if let Some(label) = self.doc.undo() {
                     self.selection = self
                         .selection
@@ -3856,6 +4012,9 @@ impl App {
                 }
             }
             Action::Redo => {
+                if self.drag.is_some() {
+                    return;
+                }
                 if let Some(label) = self.doc.redo() {
                     self.selection = self
                         .selection
@@ -4183,10 +4342,20 @@ impl App {
     // ---- keyboard ----
 
     pub fn on_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool, _utf8: &str) {
+        // Escape closes a modal dialog regardless of field focus.
+        if self.dialog.is_some() && sym == KEY_Escape {
+            self.dialog = None;
+            self.ui.focus = None;
+            self.mark_dirty();
+            return;
+        }
         // Dialogs without a focused field: Esc/Return close them.
         if self.dialog.is_some() && self.ui.focus.is_none() {
             match sym {
-                KEY_Escape => self.dialog = None,
+                KEY_Escape => {
+                    self.dialog = None;
+                    self.ui.focus = None;
+                }
                 KEY_Return | KEY_KP_Enter => {
                     if matches!(self.dialog, Some(Dialog::About) | Some(Dialog::Message(_))) {
                         self.dialog = None;
@@ -4856,7 +5025,7 @@ mod tests {
         app.selection = Some(IRect::new(10, 10, 21, 31));
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
-        let mut click = |app: &mut App, x: f64, y: f64| {
+        let click = |app: &mut App, x: f64, y: f64| {
             app.ui.on_press(x, y);
             app.left_down = true;
             app.draw_frame(&ctx, 800.0, 600.0);
@@ -4889,8 +5058,12 @@ mod tests {
         app.set_tool(Tool::MoveLayer);
         let mut st = UiState::new();
         press(&mut app, &mut st, 130.0, 30.0); // grab at image (30,30)
-        assert!(app.drag_surface.is_some() && app.drag_below.is_some());
+        assert!(
+            app.drag_surface.is_none(),
+            "drag surfaces deferred until motion"
+        );
         motion(&mut app, &mut st, 140.0, 35.0); // delta (+10,+5)
+        assert!(app.drag_surface.is_some() && app.drag_below.is_some());
         assert_eq!(
             (app.doc.active_layer().ox, app.doc.active_layer().oy),
             (0, 0),
@@ -5069,9 +5242,19 @@ mod tests {
             app.draw_canvas(&mut ui, rect);
             ui.end_frame();
         };
+        // Warm the composite/thumbnail surfaces (cold first-frame
+        // build is not Move press work; Move press itself is O(1)).
+        frame(&mut app, &mut st);
         st.on_press(300.0, 300.0);
         app.left_down = true;
+        let t = std::time::Instant::now();
         frame(&mut app, &mut st);
+        let press_ms = t.elapsed().as_secs_f64() * 1000.0;
+        // First motion builds the lazy drag caches (not part of steady-state).
+        st.on_move(308.0, 304.0);
+        let t = std::time::Instant::now();
+        frame(&mut app, &mut st);
+        let first_motion_ms = t.elapsed().as_secs_f64() * 1000.0;
         let mut worst = 0f64;
         let mut total = 0f64;
         for i in 1..=8 {
@@ -5083,7 +5266,7 @@ mod tests {
             total += ms;
         }
         eprintln!(
-            "BENCH 4k move: motion_avg={:.1}ms motion_worst={worst:.1}ms layers={}",
+            "BENCH 4k move: press={press_ms:.1}ms first_motion={first_motion_ms:.1}ms motion_avg={:.1}ms motion_worst={worst:.1}ms layers={}",
             total / 8.0,
             app.doc.layers.len()
         );
@@ -5430,7 +5613,7 @@ mod tests {
         app.open_new_dialog();
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
-        let mut click = |app: &mut App, x: f64, y: f64| {
+        let click = |app: &mut App, x: f64, y: f64| {
             app.ui.on_press(x, y);
             app.left_down = true;
             app.draw_frame(&ctx, 800.0, 600.0);
@@ -5520,7 +5703,7 @@ mod tests {
         let mut app = test_app();
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
         let ctx = cairo::Context::new(&surf).unwrap();
-        let mut draw = |app: &mut App| app.draw_frame(&ctx, 800.0, 600.0);
+        let draw = |app: &mut App| app.draw_frame(&ctx, 800.0, 600.0);
         let at = |app: &App, x: f64, y: f64| {
             app.ui
                 .cursor_rects
@@ -5579,6 +5762,220 @@ mod tests {
             Some(CursorKind::Default),
             "dialog Cancel button keeps the standard arrow"
         );
+    }
+
+    #[test]
+    fn combo_option_click_over_canvas_selects_without_painting_or_undo_entry() {
+        let mut app = test_app();
+        app.set_tool(Tool::Brush);
+        app.shape_mode = ShapeMode::Both;
+        app.ui.open_combo = Some("shape-mode".to_string());
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 1200, 700).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        // Frame 1: open dropdown registers its rect and draws.
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        // Locate the dropdown list rect registered in block_rects
+        // (3 shape-mode items -> 3*23 + 6 = 75px tall).
+        let list = app
+            .ui
+            .block_rects
+            .iter()
+            .copied()
+            .find(|r| (r.h - 75.0).abs() < 0.01 && r.w >= 110.0)
+            .expect("shape-mode dropdown rect registered");
+        // Pick a point inside row 0 that lies over the canvas area.
+        let pick_pt = (list.x + 20.0, (list.y + 16.0).max(app.canvas_rect.y + 6.0));
+        assert!(
+            app.canvas_rect.contains(pick_pt.0, pick_pt.1),
+            "test point must overlap the canvas (got {:?} vs {:?})",
+            pick_pt,
+            app.canvas_rect
+        );
+        let before_px = app.doc.active_layer().raster.px.to_vec();
+        app.ui.on_press(pick_pt.0, pick_pt.1);
+        app.left_down = true;
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        app.ui.on_release(pick_pt.0, pick_pt.1);
+        app.left_down = false;
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        assert_eq!(app.shape_mode, ShapeMode::Outline, "option 0 selected");
+        assert_eq!(app.ui.open_combo, None, "dropdown closed");
+        assert!(!app.doc.can_undo(), "no brush stroke pushed on canvas");
+        assert_eq!(
+            &app.doc.active_layer().raster.px[..],
+            before_px.as_slice(),
+            "canvas pixels under dropdown were not painted"
+        );
+
+        // Reopen and click outside on the canvas: closes without painting.
+        app.ui.open_combo = Some("shape-mode".to_string());
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        let sx = app.canvas_rect.x + app.canvas_rect.w * 0.5;
+        let sy = app.canvas_rect.y + app.canvas_rect.h * 0.5;
+        app.ui.on_press(sx, sy);
+        app.left_down = true;
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        app.ui.on_release(sx, sy);
+        app.left_down = false;
+        app.draw_frame(&ctx, 1200.0, 700.0);
+        assert_eq!(app.ui.open_combo, None, "outside press closes combo");
+        assert_eq!(&app.doc.active_layer().raster.px[..], before_px.as_slice());
+        assert!(!app.doc.can_undo());
+    }
+
+    #[test]
+    fn batched_press_motion_release_in_one_frame_paints_full_segment() {
+        let mut app = test_app();
+        app.set_tool(Tool::Brush);
+        // Screen (200, 200) -> image (100? canvas_rect.x = 100 -> ix = 100)
+        let surf_warm = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx_warm = cairo::Context::new(&surf_warm).unwrap();
+        app.draw_frame(&ctx_warm, 800.0, 600.0);
+        let (ox, oy) = app.img_origin();
+        let (x0, y0) = (ox + 20.5 * app.zoom, oy + 20.5 * app.zoom);
+        let (x1, y1) = (ox + 45.5 * app.zoom, oy + 30.5 * app.zoom);
+        app.ui.on_press(x0, y0);
+        app.left_down = true;
+        app.ui.on_move(x1, y1);
+        // Release arrives before a frame: left_down becomes false first.
+        app.ui.on_release(x1, y1);
+        app.left_down = false;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let (a0x, a0y) = app.screen_to_img(x0, y0);
+        let (a1x, a1y) = app.screen_to_img(x1, y1);
+        assert_ne!(
+            app.doc.active_layer().raster.get(a0x, a0y),
+            Some(WHITE),
+            "stroke start painted from press position"
+        );
+        assert_ne!(
+            app.doc.active_layer().raster.get(a1x, a1y),
+            Some(WHITE),
+            "final segment to release position painted"
+        );
+        assert!(app.drag.is_none(), "drag ended on batched release");
+        assert!(app.doc.can_undo());
+
+        // Shape batched Press at A + Motion/Release at B commits to B.
+        let mut app = test_app();
+        app.set_tool(Tool::Line);
+        app.brush_size = 1;
+        app.primary = [0, 0, 0, 255];
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let (ox, oy) = app.img_origin();
+        let (x0, y0) = (ox + 20.5 * app.zoom, oy + 40.5 * app.zoom);
+        let (x1, y1) = (ox + 55.5 * app.zoom, oy + 40.5 * app.zoom);
+        app.ui.on_press(x0, y0);
+        app.left_down = true;
+        app.ui.on_move(x1, y1);
+        app.ui.on_release(x1, y1);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let (sx0, sy0) = app.screen_to_img(x0, y0);
+        let (sx1, sy1) = app.screen_to_img(x1, y1);
+        assert_eq!(
+            app.doc.active_layer().raster.get(sx0, sy0),
+            Some([0, 0, 0, 255])
+        );
+        assert_eq!(
+            app.doc.active_layer().raster.get(sx1, sy1),
+            Some([0, 0, 0, 255]),
+            "line commits to release x, not stale preview cur"
+        );
+    }
+
+    #[test]
+    fn move_layer_click_without_motion_pushes_no_history_or_redo_loss() {
+        let mut app = test_app();
+        // Seed redo stack by making an edit and undoing it.
+        app.doc.push_history("edit");
+        app.doc.active_layer_mut().raster.set(1, 1, [0, 0, 0, 255]);
+        app.doc.undo();
+        assert!(app.doc.can_redo());
+        app.doc.dirty = false;
+
+        app.set_tool(Tool::MoveLayer);
+        let mut st = UiState::new();
+        press(&mut app, &mut st, 130.0, 30.0);
+        assert!(app.drag_below.is_none() && app.drag_surface.is_none());
+        release(&mut app, &mut st, 130.0, 30.0);
+        assert!(!app.doc.can_undo(), "no-op move click adds no undo entry");
+        assert!(app.doc.can_redo(), "no-op move click keeps redo stack");
+        assert!(!app.doc.dirty, "no-op move click keeps doc clean");
+
+        // Switching tools mid-move frees full-res drag surfaces/caches.
+        press(&mut app, &mut st, 130.0, 30.0);
+        motion(&mut app, &mut st, 160.0, 45.0);
+        assert!(app.drag_below.is_some());
+        app.set_tool(Tool::Brush);
+        assert!(app.drag_below.is_none() && app.drag_surface.is_none());
+        assert!(app.drag_orig.is_none() && app.drag.is_none());
+    }
+
+    #[test]
+    fn dialog_cancel_clears_focus_and_escape_works_with_background_focus() {
+        let mut app = test_app();
+        app.dialog = Some(Dialog::New {
+            w: "800".into(),
+            h: "600".into(),
+            bg: "White".into(),
+            clipboard: None,
+        });
+        app.ui.focus_field("new-w", 3, true);
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!(app.ui.focus.as_deref(), Some("new-w"));
+        app.ui.focus = Some("hex".to_string());
+        app.on_key(KEY_Escape, false, false, false, "");
+        assert!(
+            app.dialog.is_none(),
+            "Escape closes modal dialog despite stale focus"
+        );
+        assert_eq!(app.ui.focus, None, "closing dialog clears focus");
+
+        // Pressing any button/canvas outside text fields clears focus (waygui).
+        app.dialog = Some(Dialog::New {
+            w: "800".into(),
+            h: "600".into(),
+            bg: "White".into(),
+            clipboard: None,
+        });
+        app.ui.focus_field("new-w", 3, true);
+        app.draw_frame(&ctx, 800.0, 600.0);
+        // Find Cancel button via text/click: press outside text fields on dialog
+        // Cancel is drawn with press_button_styled; click at bottom-right of dialog.
+        // Locate Cancel rect through a tiny probe: press Escape after focus on field
+        // goes to text field; instead verify ui.focus clears after draw_frame when
+        // dialog_closed path runs (exercised via pk-cancel style button). We assert
+        // on_press clears focus directly:
+        app.ui.on_press(5.0, 590.0);
+        assert_eq!(
+            app.ui.focus, None,
+            "press outside text field drops stale focus"
+        );
+    }
+
+    #[test]
+    fn fill_noop_does_not_push_history_or_dirty_region() {
+        let mut app = test_app();
+        app.primary = WHITE;
+        app.set_tool(Tool::Fill);
+        // Point inside image whose pixel is already white.
+        let pt = (app.canvas_rect.x + 5.0, app.canvas_rect.y + 5.0);
+        let mut st = UiState::new();
+        press(&mut app, &mut st, pt.0, pt.1);
+        assert!(
+            !app.doc.can_undo(),
+            "fill with seed==color pushes no history"
+        );
+        assert!(
+            app.dirty_region.is_none(),
+            "no-op fill marks no dirty region"
+        );
+        assert_eq!(app.doc.history_len(), 1);
     }
 
     #[test]
@@ -5765,7 +6162,7 @@ mod tests {
         let mut app = test_app();
         app.doc = Document::new(48, 32, Some(WHITE));
         let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
-        let mut draw = |app: &mut App| {
+        let draw = |app: &mut App| {
             let ctx = cairo::Context::new(&surf).unwrap();
             app.draw_frame(&ctx, 800.0, 600.0);
         };
