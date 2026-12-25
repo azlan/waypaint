@@ -1266,7 +1266,15 @@ impl App {
             let first_canvas = self.canvas_rect.w == 0.0;
             self.canvas_rect = canvas_rect;
             if first_canvas {
-                self.fit_to_window();
+                if self.fit_first_layout {
+                    // Launched with an image file: fit it to the window.
+                    self.fit_to_window();
+                } else {
+                    // Empty startup canvas: show actual size (100%),
+                    // centred -- no automatic zoom.
+                    self.zoom_100_centered();
+                }
+                self.fit_first_layout = false;
             }
             ui.register_scroll("canvas", canvas_rect);
 
@@ -5160,6 +5168,26 @@ mod tests {
             } => (w.clone(), h.clone(), *clipboard),
             _ => panic!("expected New dialog"),
         }
+    }
+
+    #[test]
+    fn startup_empty_canvas_uses_100_percent_centered_not_fit_zoom() {
+        let mut app = App::new(None);
+        app.scale = 2; // 200% display: device-pixel 100% = logical 0.5
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert_eq!((app.doc.w, app.doc.h), (800, 600));
+        assert_eq!(app.zoom, 0.5, "startup must not fit-zoom");
+        assert_eq!(app.zoom_percent(), 100);
+        assert_eq!(
+            app.pan,
+            (
+                (app.canvas_rect.w - 800.0 * 0.5) / 2.0,
+                (app.canvas_rect.h - 600.0 * 0.5) / 2.0
+            ),
+            "startup empty canvas is centred at 100%"
+        );
     }
 
     #[test]

@@ -93,7 +93,9 @@ release. Shapes/select preview in the frontend, commit at release.
   sizes plus a "Clipboard (W × H)" entry to switch back. Dialog
   combo selections are applied after restoring the dialog (the
   dialog is taken out of `self.dialog` during the draw). Creating
-  a new image shows it at device-pixel 100% centred (no fit-zoom).
+  a new image and launching with the empty startup canvas show it
+  at device-pixel 100% centred (no fit-zoom); only launching with
+  an image file fits to the window on first layout.
 
 ## Build / test / run
 

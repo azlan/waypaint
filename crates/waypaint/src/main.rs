@@ -194,6 +194,10 @@ pub struct App {
     /// changes) and the key they were built for.
     pub menus_cache: Option<Vec<waygui::MenuDef>>,
     pub menus_key: Option<u32>,
+    /// First-layout view mode: true when launched with an image file
+    /// (fit-to-window), false for the empty startup canvas (100%
+    /// device-pixel centered, no fit-zoom).
+    pub fit_first_layout: bool,
     pub zoom: f64,
     /// Image origin offset from the canvas-rect origin, in screen px.
     pub pan: (f64, f64),
@@ -248,15 +252,15 @@ pub struct App {
 
 impl App {
     pub fn new(initial_file: Option<PathBuf>) -> Self {
-        let doc = match initial_file {
+        let (doc, opened_file) = match initial_file {
             Some(p) => match waypaint_core::load_raster(&p) {
-                Ok(r) => Document::from_raster(r, Some(p.clone())),
+                Ok(r) => (Document::from_raster(r, Some(p.clone())), true),
                 Err(e) => {
                     eprintln!("waypaint: cannot open {}: {e}", p.display());
-                    Document::new(800, 600, Some(waypaint_core::WHITE))
+                    (Document::new(800, 600, Some(waypaint_core::WHITE)), false)
                 }
             },
-            None => Document::new(800, 600, Some(waypaint_core::WHITE)),
+            None => (Document::new(800, 600, Some(waypaint_core::WHITE)), false),
         };
         Self {
             running: true,
@@ -322,6 +326,7 @@ impl App {
             title_buf: String::new(),
             menus_cache: None,
             menus_key: None,
+            fit_first_layout: opened_file,
             zoom: 1.0,
             pan: (0.0, 0.0),
             canvas_rect: Rect::default(),
@@ -1880,7 +1885,6 @@ fn main() {
         .roundtrip(&mut app)
         .expect("failed to initialize Wayland surface");
     app.maybe_init_xdg_surface(&qh);
-    app.fit_to_window();
 
     let mut immediate = true;
     while app.running {
