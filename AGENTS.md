@@ -113,6 +113,18 @@ switch/doc reset).
   (cached menus/title/status/option/id tables; history labels are
   borrowed `&str` accessors). Benches: `bench_4k_stroke`,
   `bench_4k_move`, `bench_4k_ui_and_ops` (ignored tests).
+- Text tool: Paint.NET-style inline editing. Click/drag on the
+  canvas places a `TextEdit { start, cur, text }`; typing inserts
+  (Enter = newline, Backspace deletes, Esc cancels), previewed live
+  in the primary colour at the toolbar Font size (6..256, default
+  24; toolbar shows Font instead of Brush while Text is active).
+  Clicking the canvas again, switching tools, most actions, opening
+  a modal dialog (cancel), or Ctrl+S commits first; Ctrl+C/V copy/
+  paste the edit buffer. Commit renders glyphs via Cairo to a
+  coverage mask (`render_text_raster`), pushes one "Text" history
+  step, `ensure_active_bounds`, then core `paste_over`. Cursor over
+  canvas is I-beam (`CursorKind::Text`). No font-family choice yet
+  (system Sans); `T` shortcut remains Move Layer.
 - File dialogs: `rfd` (xdg portal on Wayland) for Open/Save-As.
   In-place Ctrl+S when a path is known.
 - Cursors: `waygui::UiState::cursor_rects` collects `(Rect, CursorKind)`

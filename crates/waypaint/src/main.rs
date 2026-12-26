@@ -41,7 +41,7 @@ use xkbcommon::xkb::{
     STATE_MODS_LOCKED,
 };
 
-use app::{Dialog, Drag, Tool};
+use app::{Dialog, Drag, TextEdit, Tool};
 
 // ---------------------------------------------------------------- SHM pool
 
@@ -238,6 +238,10 @@ pub struct App {
     pub prev_tool: Tool,
     pub brush_size: u32,
     pub brush_str: String,
+    /// Inline text-tool edit in progress (canvas coords), if any.
+    pub text_edit: Option<TextEdit>,
+    pub text_size: u32,
+    pub text_size_str: String,
     pub shape_mode: waypaint_core::ShapeMode,
     pub primary: waypaint_core::Color,
     pub secondary: waypaint_core::Color,
@@ -377,6 +381,9 @@ impl App {
             prev_tool: Tool::Brush,
             brush_size: 4,
             brush_str: "4".to_string(),
+            text_edit: None,
+            text_size: 24,
+            text_size_str: "24".to_string(),
             shape_mode: waypaint_core::ShapeMode::Both,
             primary: [0, 0, 0, 255],
             secondary: waypaint_core::WHITE,

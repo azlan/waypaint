@@ -42,6 +42,7 @@ pub enum Tool {
     Line,
     Rectangle,
     Ellipse,
+    Text,
     Zoom,
     MoveLayer,
 }
@@ -58,6 +59,7 @@ impl Tool {
             Tool::Line => "Line",
             Tool::Rectangle => "Rectangle",
             Tool::Ellipse => "Ellipse",
+            Tool::Text => "Text",
             Tool::Zoom => "Zoom",
             Tool::MoveLayer => "Move Layer",
         }
@@ -73,6 +75,7 @@ impl Tool {
             Tool::Line => "Drag to draw a straight line.",
             Tool::Rectangle => "Drag to draw a rectangle (fill = tool bar setting).",
             Tool::Ellipse => "Drag to draw an ellipse (fill = tool bar setting).",
+            Tool::Text => "Click or drag on the canvas, then type. Enter: new line; click away or switch tool: finish; Esc: cancel.",
             Tool::Zoom => "Click to zoom in; right-click to zoom out. Ctrl+wheel zooms too.",
             Tool::MoveLayer => "Drag to move the active layer's pixels.",
         }
@@ -89,11 +92,12 @@ impl Tool {
             Tool::Line => "tool-line",
             Tool::Rectangle => "tool-rectangle",
             Tool::Ellipse => "tool-ellipse",
+            Tool::Text => "tool-text",
             Tool::Zoom => "tool-zoom",
             Tool::MoveLayer => "tool-move-layer",
         }
     }
-    pub const ALL: [Tool; 11] = [
+    pub const ALL: [Tool; 12] = [
         Tool::Select,
         Tool::Brush,
         Tool::Pencil,
@@ -103,6 +107,7 @@ impl Tool {
         Tool::Line,
         Tool::Rectangle,
         Tool::Ellipse,
+        Tool::Text,
         Tool::Zoom,
         Tool::MoveLayer,
     ];
@@ -180,6 +185,16 @@ pub enum Drag {
     Move {
         start: (i32, i32),
     },
+}
+
+/// Inline text-tool edit: anchor (top-left, canvas coords), the
+/// opposite box corner from the placing drag, and the typed text
+/// (`\n` separated). Previewed live; committed as one undo step.
+#[derive(Clone)]
+pub struct TextEdit {
+    pub start: (i32, i32),
+    pub cur: (i32, i32),
+    pub text: String,
 }
 
 #[derive(Clone)]
@@ -875,6 +890,10 @@ const BRUSH_SIZES: [&str; 12] = [
     "1", "2", "3", "4", "6", "8", "12", "16", "24", "32", "48", "64",
 ];
 
+const TEXT_SIZES: [&str; 11] = [
+    "10", "12", "14", "18", "24", "32", "40", "48", "64", "96", "128",
+];
+
 /// Standard new-image presets (alternative to the clipboard size).
 const NEW_PRESETS: [(u32, u32, &str); 9] = [
     (640, 480, "640 × 480"),
@@ -931,6 +950,11 @@ fn new_size_current_label(clipboard: Option<(u32, u32)>, w: &str, h: &str) -> St
 
 const RGBA_IDS: [&str; 4] = ["rgba-0", "rgba-1", "rgba-2", "rgba-3"];
 const LAYER_BTN_IDS: [&str; 4] = ["layer-btn-0", "layer-btn-1", "layer-btn-2", "layer-btn-3"];
+
+fn text_size_opts() -> &'static [String] {
+    static OPTS: OnceLock<Vec<String>> = OnceLock::new();
+    OPTS.get_or_init(|| TEXT_SIZES.iter().map(|s| s.to_string()).collect())
+}
 
 fn brush_size_opts() -> &'static [String] {
     static OPTS: OnceLock<Vec<String>> = OnceLock::new();
@@ -1079,6 +1103,7 @@ impl App {
 
     fn reset_view_after_doc_change(&mut self) {
         self.selection = None;
+        self.text_edit = None;
         self.drag = None;
         self.drag_orig = None;
         self.drag_below = None;
@@ -1092,6 +1117,9 @@ impl App {
     }
 
     pub fn set_tool(&mut self, t: Tool) {
+        if t != Tool::Text {
+            self.commit_text_edit();
+        }
         if t != Tool::Picker {
             self.prev_tool = t;
         }
@@ -1180,12 +1208,6 @@ impl App {
         // ensure_surfaces in draw_canvas, so the changed region is
         // painted in this same frame. Callers outside a frame
         // (keyboard/actions) mark dirty themselves.
-    }
-
-    /// Composite-only change (layer visibility/opacity): rewrite
-    /// the whole composite surface, layer surfaces stay valid.
-    fn mark_composite_dirty(&mut self) {
-        self.mark_region_dirty((0, 0, self.doc.w as i32, self.doc.h as i32));
     }
 
     fn update_region_surfaces(&mut self, region: (i32, i32, i32, i32)) {
@@ -1430,6 +1452,9 @@ impl App {
                 ui.st.open_combo = None;
             }
             self.dialog_open_prev = dialog_open;
+            if dialog_open {
+                self.text_edit = None;
+            }
             ui.block_open_combo();
             self.draw_canvas(&mut ui, canvas_rect);
             self.draw_status_bar(&mut ui, Rect::new(0.0, status_y, w, STATUS_H), title_h);
@@ -1505,6 +1530,12 @@ impl App {
                 if let Some(s) = BRUSH_SIZES.get(idx) {
                     self.brush_str = s.to_string();
                     self.brush_size = s.parse().unwrap_or(4);
+                }
+            }
+            "text-size" => {
+                if let Some(s) = TEXT_SIZES.get(idx) {
+                    self.text_size_str = s.to_string();
+                    self.text_size = s.parse().unwrap_or(24);
                 }
             }
             "shape-mode" => {
@@ -1590,54 +1621,75 @@ impl App {
             Action::Paste
         );
         x += 10.0;
-        // Brush size (editable combo).
-        let tw = ui.measure("Brush:", FontKind::Sans, 12.0);
+        // Size control: Font size for the Text tool, Brush size otherwise.
+        let text_mode = self.tool == Tool::Text;
+        let size_label = if text_mode { "Font:" } else { "Brush:" };
+        let tw = ui.measure(size_label, FontKind::Sans, 12.0);
         ui.text(
             x,
             ui.line_top(Rect::new(x, by, tw, bh), 12.0),
-            "Brush:",
+            size_label,
             FontKind::Sans,
             12.0,
             ui.st.palette.text_dim,
         );
         x += tw + 4.0;
-        let mut tmp = std::mem::take(&mut self.brush_str);
-        let out = ui.combo_edit(
-            "brush-size",
-            Rect::new(x, by + 2.0, 62.0, 24.0),
-            &mut tmp,
-            brush_size_opts(),
-        );
-        self.brush_str = tmp;
-        if matches!(out, FieldOutcome::Changed) {
-            if let Ok(v) = self.brush_str.trim().parse::<u32>() {
-                self.brush_size = v.clamp(1, 128);
-                self.brush_str = self.brush_size.to_string();
+        if text_mode {
+            let mut tmp = std::mem::take(&mut self.text_size_str);
+            let out = ui.combo_edit(
+                "text-size",
+                Rect::new(x, by + 2.0, 62.0, 24.0),
+                &mut tmp,
+                text_size_opts(),
+            );
+            self.text_size_str = tmp;
+            if matches!(out, FieldOutcome::Changed) {
+                if let Ok(v) = self.text_size_str.trim().parse::<u32>() {
+                    self.text_size = v.clamp(6, 256);
+                    self.text_size_str = self.text_size.to_string();
+                }
+            }
+        } else {
+            let mut tmp = std::mem::take(&mut self.brush_str);
+            let out = ui.combo_edit(
+                "brush-size",
+                Rect::new(x, by + 2.0, 62.0, 24.0),
+                &mut tmp,
+                brush_size_opts(),
+            );
+            self.brush_str = tmp;
+            if matches!(out, FieldOutcome::Changed) {
+                if let Ok(v) = self.brush_str.trim().parse::<u32>() {
+                    self.brush_size = v.clamp(1, 128);
+                    self.brush_str = self.brush_size.to_string();
+                }
             }
         }
         x += 70.0;
-        let sw = ui.measure("Shape:", FontKind::Sans, 12.0);
-        ui.text(
-            x,
-            ui.line_top(Rect::new(x, by, sw, bh), 12.0),
-            "Shape:",
-            FontKind::Sans,
-            12.0,
-            ui.st.palette.text_dim,
-        );
-        x += sw + 4.0;
-        let cur = match self.shape_mode {
-            ShapeMode::Outline => "Outline",
-            ShapeMode::Filled => "Filled",
-            ShapeMode::Both => "Outline + Fill",
-        };
-        ui.combo(
-            "shape-mode",
-            Rect::new(x, by + 2.0, 110.0, 24.0),
-            cur,
-            shape_opts(),
-        );
-        x += 118.0;
+        if !text_mode {
+            let sw = ui.measure("Shape:", FontKind::Sans, 12.0);
+            ui.text(
+                x,
+                ui.line_top(Rect::new(x, by, sw, bh), 12.0),
+                "Shape:",
+                FontKind::Sans,
+                12.0,
+                ui.st.palette.text_dim,
+            );
+            x += sw + 4.0;
+            let cur = match self.shape_mode {
+                ShapeMode::Outline => "Outline",
+                ShapeMode::Filled => "Filled",
+                ShapeMode::Both => "Outline + Fill",
+            };
+            ui.combo(
+                "shape-mode",
+                Rect::new(x, by + 2.0, 110.0, 24.0),
+                cur,
+                shape_opts(),
+            );
+            x += 118.0;
+        }
         // Zoom controls, right-aligned.
         let zw = 66.0;
         let zx = rect.right() - 8.0 - zw - 4.0 - 34.0 - 4.0 - 34.0;
@@ -2351,6 +2403,7 @@ impl App {
             ui.set_cursor(win, CursorKind::Grabbing);
         } else {
             let kind = match self.tool {
+                Tool::Text => CursorKind::Text,
                 Tool::MoveLayer => CursorKind::Move,
                 Tool::Zoom => {
                     if self.alt_down {
@@ -2432,6 +2485,11 @@ impl App {
         // Shape drag preview.
         if let Some(Drag::Shape { start, cur }) = self.drag {
             self.draw_shape_preview(ui, start, cur);
+        }
+
+        // Inline text preview (not yet committed to the raster).
+        if let Some(edit) = &self.text_edit {
+            self.draw_text_preview(ui, edit);
         }
 
         // Selection outline (dashed).
@@ -2601,6 +2659,18 @@ impl App {
                         self.mark_dirty();
                     }
                 }
+                Tool::Text => {
+                    self.commit_text_edit();
+                    self.text_edit = Some(TextEdit {
+                        start: (six, siy),
+                        cur: (six, siy),
+                        text: String::new(),
+                    });
+                    self.status_msg =
+                        "Type text - Enter: new line; click away or switch tool: finish; Esc: cancel"
+                            .into();
+                    self.mark_dirty();
+                }
                 Tool::Line | Tool::Rectangle | Tool::Ellipse => {
                     self.drag = Some(Drag::Shape {
                         start: (six, siy),
@@ -2628,6 +2698,13 @@ impl App {
                     self.drag_below = None;
                     self.drag_surface = None;
                 }
+            }
+        }
+
+        // Track the placing-drag corner of an in-progress text box.
+        if !modal && self.text_edit.is_some() && (self.left_down || ui.st.release.is_some()) {
+            if let Some(edit) = &mut self.text_edit {
+                edit.cur = (ix, iy);
             }
         }
 
@@ -2923,6 +3000,109 @@ impl App {
         self.mark_region_dirty(region);
         self.mark_dirty();
         self.status_msg = format!("{label} drawn");
+    }
+
+    fn insert_text(&mut self, s: &str) {
+        let Some(edit) = &mut self.text_edit else {
+            return;
+        };
+        let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
+        for ch in normalized.chars() {
+            match ch {
+                '\t' => edit.text.push_str("    "),
+                '\n' => edit.text.push('\n'),
+                '\u{0}' => edit.text.push('\u{fffd}'),
+                c if !c.is_control() => edit.text.push(c),
+                _ => {}
+            }
+        }
+    }
+
+    /// Commit the pending inline text edit onto the active layer as
+    /// one undoable "Text" step. Returns true when pixels changed.
+    fn commit_text_edit(&mut self) -> bool {
+        let Some(edit) = self.text_edit.take() else {
+            return false;
+        };
+        if edit.text.trim().is_empty() {
+            self.mark_dirty();
+            return false;
+        }
+        match render_text_raster(&edit.text, self.text_size, self.primary) {
+            Some((mask, true)) => {
+                let region = IRect::new(edit.start.0, edit.start.1, mask.w, mask.h);
+                self.doc.push_history("Text");
+                self.ensure_active_bounds(region);
+                let (lx, ly) = self.to_layer(edit.start.0, edit.start.1);
+                self.doc.active_layer_mut().raster.paste_over(&mask, lx, ly);
+                self.mark_region_dirty((region.x, region.y, region.right(), region.bottom()));
+                self.mark_dirty();
+                self.status_msg = "Text added".into();
+                true
+            }
+            _ => {
+                self.status_msg = "Text could not be rendered".into();
+                self.mark_dirty();
+                false
+            }
+        }
+    }
+
+    fn draw_text_preview(&self, ui: &Ui, edit: &TextEdit) {
+        let (ox, oy) = self.img_origin();
+        let ctx = ui.ctx;
+        let size = self.text_size as f64;
+        let (tw, th, line_h, ascent) = measure_text_block(&edit.text, size);
+        let zoom = self.zoom;
+        let sx = ox + edit.start.0 as f64 * zoom;
+        let sy = oy + edit.start.1 as f64 * zoom;
+        let dx0 = ox + edit.start.0 as f64 * zoom;
+        let dy0 = oy + edit.start.1 as f64 * zoom;
+        let dx1 = ox + (edit.cur.0 as f64 + 1.0) * zoom;
+        let dy1 = oy + (edit.cur.1 as f64 + 1.0) * zoom;
+        let bx0 = dx0.min(sx);
+        let by0 = dy0.min(sy);
+        let bx1 = dx1.max(sx + tw * zoom);
+        let by1 = dy1.max(sy + th * zoom);
+        // Dashed edit box around the placing drag and the text extent.
+        let _ = ctx.save();
+        ctx.set_dash(&[4.0, 3.0], 0.0);
+        ctx.set_line_width(1.0);
+        let acc = ui.st.palette.accent;
+        ctx.set_source_rgb(acc.0, acc.1, acc.2);
+        ctx.rectangle(bx0, by0, (bx1 - bx0).max(1.0), (by1 - by0).max(1.0));
+        let _ = ctx.stroke();
+        let _ = ctx.restore();
+        // Text in image coordinates (scaled by zoom), primary colour.
+        let _ = ctx.save();
+        ctx.translate(sx, sy);
+        ctx.scale(zoom, zoom);
+        ctx.set_font_size(size);
+        ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        let c = self.primary;
+        ctx.set_source_rgba(
+            c[0] as f64 / 255.0,
+            c[1] as f64 / 255.0,
+            c[2] as f64 / 255.0,
+            c[3] as f64 / 255.0,
+        );
+        let mut y = ascent;
+        for line in edit.text.split('\n') {
+            ctx.move_to(0.0, y);
+            let _ = ctx.show_text(&cairo_safe_line(line));
+            y += line_h;
+        }
+        // End-of-text caret.
+        let last = edit.text.rsplit('\n').next().unwrap_or("");
+        let caret_x = measure_text_block(last, size).0;
+        let lines = edit.text.split('\n').count().max(1);
+        let caret_top = (lines - 1) as f64 * line_h;
+        ctx.set_line_width((1.0 / zoom.max(0.01)).max(0.25));
+        ctx.set_source_rgb(acc.0, acc.1, acc.2);
+        ctx.move_to(caret_x, caret_top);
+        ctx.line_to(caret_x, caret_top + line_h);
+        let _ = ctx.stroke();
+        let _ = ctx.restore();
     }
 
     fn draw_shape_preview(&self, ui: &Ui, start: (i32, i32), cur: (i32, i32)) {
@@ -3975,6 +4155,14 @@ impl App {
     }
 
     fn do_action(&mut self, action: Action) {
+        if self.text_edit.is_some() {
+            match action {
+                Action::Undo | Action::Redo => return,
+                _ => {
+                    self.commit_text_edit();
+                }
+            }
+        }
         match action {
             Action::New => {
                 if !self.confirm_if_dirty(Pending::New, "creating a new image") {
@@ -4341,7 +4529,7 @@ impl App {
 
     // ---- keyboard ----
 
-    pub fn on_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool, _utf8: &str) {
+    pub fn on_key(&mut self, sym: u32, ctrl: bool, shift: bool, alt: bool, utf8: &str) {
         // Escape closes a modal dialog regardless of field focus.
         if self.dialog.is_some() && sym == KEY_Escape {
             self.dialog = None;
@@ -4362,6 +4550,63 @@ impl App {
                     }
                 }
                 _ => {}
+            }
+            self.mark_dirty();
+            return;
+        }
+        // Inline text editing consumes keys before global shortcuts:
+        // letters type, Enter makes a new line, Esc cancels, and
+        // clicking away / switching tools commits (see set_tool).
+        if self.text_edit.is_some() {
+            if ctrl {
+                match sym {
+                    KEY_s | KEY_S if shift => {
+                        self.commit_text_edit();
+                        self.do_action(Action::SaveAs);
+                    }
+                    KEY_s | KEY_S => {
+                        self.commit_text_edit();
+                        self.do_action(Action::Save);
+                    }
+                    KEY_c | KEY_C => {
+                        let text = self
+                            .text_edit
+                            .as_ref()
+                            .map(|e| e.text.clone())
+                            .unwrap_or_default();
+                        if let Some(qh) = self.qh_stored.clone() {
+                            self.set_clipboard_text(&qh, text);
+                        }
+                    }
+                    KEY_v | KEY_V => {
+                        if let Some(conn) = self.conn_stored.clone() {
+                            let text = self.clipboard_text(&conn);
+                            if !text.is_empty() {
+                                self.insert_text(&text);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            } else if !alt {
+                match sym {
+                    KEY_Escape => {
+                        self.text_edit = None;
+                        self.status_msg = "Text cancelled".into();
+                    }
+                    KEY_BackSpace => {
+                        if let Some(edit) = &mut self.text_edit {
+                            edit.text.pop();
+                        }
+                    }
+                    KEY_Return | KEY_KP_Enter => self.insert_text("\n"),
+                    KEY_Tab => self.insert_text("    "),
+                    _ => {
+                        if !utf8.is_empty() {
+                            self.insert_text(utf8);
+                        }
+                    }
+                }
             }
             self.mark_dirty();
             return;
@@ -4567,6 +4812,94 @@ fn img_to_screen_rect(r: IRect, ox: f64, oy: f64, zoom: f64) -> Rect {
     )
 }
 
+fn cairo_safe_line(line: &str) -> String {
+    line.replace('\0', "\u{fffd}")
+}
+
+/// (width, height, line_height, ascent) of a text block at `size` px,
+/// measured on a throwaway 1x1 Cairo context (identity transform).
+fn measure_text_block(text: &str, size: f64) -> (f64, f64, f64, f64) {
+    let Ok(surf) = cairo::ImageSurface::create(cairo::Format::ARgb32, 1, 1) else {
+        return (0.0, size * 1.38, size * 1.38, size * 1.08);
+    };
+    let Ok(ctx) = cairo::Context::new(&surf) else {
+        return (0.0, size * 1.38, size * 1.38, size * 1.08);
+    };
+    ctx.set_font_size(size);
+    ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+    let (line_h, ascent) = ctx
+        .font_extents()
+        .map(|e| (e.height().max(size), e.ascent()))
+        .unwrap_or((size * 1.38, size * 1.08));
+    let mut width = 0.0f64;
+    let mut lines = 0usize;
+    for line in text.split('\n') {
+        lines += 1;
+        let w = ctx
+            .text_extents(&cairo_safe_line(line))
+            .map(|e| e.x_advance().max(0.0))
+            .unwrap_or(0.0);
+        width = width.max(w);
+    }
+    (width, line_h * lines.max(1) as f64, line_h, ascent)
+}
+
+/// Render text as a straight-alpha coverage mask tinted with `color`:
+/// glyphs are drawn white on a transparent surface, so each pixel's
+/// premultiplied alpha is the glyph coverage, scaled by `color`'s
+/// alpha. Returns `(raster, any_visible_pixel)`.
+fn render_text_raster(text: &str, size: u32, color: Color) -> Option<(Raster, bool)> {
+    if size == 0 || color[3] == 0 {
+        return None;
+    }
+    let (tw, th, line_h, ascent) = measure_text_block(text, size as f64);
+    let w = ((tw.ceil() as i32) + 4).clamp(1, 16_384) as u32;
+    let h = ((th.ceil() as i32) + 4).clamp(1, 16_384) as u32;
+    let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
+    {
+        let ctx = cairo::Context::new(&surf).ok()?;
+        ctx.set_font_size(size as f64);
+        ctx.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Normal);
+        ctx.set_source_rgb(1.0, 1.0, 1.0);
+        let mut y = 2.0 + ascent;
+        for line in text.split('\n') {
+            ctx.move_to(2.0, y);
+            let _ = ctx.show_text(&cairo_safe_line(line));
+            y += line_h;
+        }
+    }
+    surf.flush();
+    let stride = surf.stride().max(0) as usize;
+    let mut data = surf.data().ok()?;
+    let d: &[u8] = &mut data;
+    let mut out = Raster::transparent(w, h);
+    let px = out.px.as_mut_slice();
+    let mut any = false;
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let si = y * stride + x * 4;
+            if si + 3 >= d.len() {
+                continue;
+            }
+            let cov = d[si + 3] as u32;
+            if cov == 0 {
+                continue;
+            }
+            let a = premul(cov as u8, color[3] as u32);
+            if a == 0 {
+                continue;
+            }
+            any = true;
+            let oi = (y * w as usize + x) * 4;
+            px[oi] = color[0];
+            px[oi + 1] = color[1];
+            px[oi + 2] = color[2];
+            px[oi + 3] = a;
+        }
+    }
+    Some((out, any))
+}
+
 /// Tiny line icons for the Tools panel (drawn, like waypad's).
 fn draw_tool_glyph(ui: &Ui, tool: Tool, r: Rect, rgb: waygui::Rgb) {
     let ctx = ui.ctx;
@@ -4654,6 +4987,20 @@ fn draw_tool_glyph(ui: &Ui, tool: Tool, r: Rect, rgb: waygui::Rgb) {
             ctx.arc(0.0, 0.0, 1.0, 0.0, std::f64::consts::TAU);
             let _ = ctx.stroke();
             let _ = ctx.restore();
+        }
+        Tool::Text => {
+            // Capital T: top bar, stem, foot serifs.
+            ctx.set_line_width(1.8);
+            ctx.move_to(cx - 7.0, cy - 7.0);
+            ctx.line_to(cx + 7.0, cy - 7.0);
+            let _ = ctx.stroke();
+            ctx.set_line_width(1.5);
+            ctx.move_to(cx, cy - 7.0);
+            ctx.line_to(cx, cy + 7.0);
+            let _ = ctx.stroke();
+            ctx.move_to(cx - 4.0, cy + 7.0);
+            ctx.line_to(cx + 4.0, cy + 7.0);
+            let _ = ctx.stroke();
         }
         Tool::MoveLayer => {
             // Four-way arrow: cross lines + arrowheads.
@@ -5374,7 +5721,7 @@ mod tests {
         };
         // Force a dirty-region pass over the whole canvas.
         app.surfaces_dirty = false;
-        app.mark_composite_dirty();
+        app.mark_region_dirty((0, 0, app.doc.w as i32, app.doc.h as i32));
         app.ensure_surfaces();
         let surf = app.composite_surface.as_mut().unwrap();
         let region: Vec<u8> = {
@@ -5824,6 +6171,112 @@ mod tests {
     }
 
     #[test]
+    fn text_tool_types_multiline_and_commits_on_next_click() {
+        let mut app = test_app();
+        app.set_tool(Tool::Text);
+        app.primary = [255, 0, 0, 255];
+        app.text_size = 24;
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let (ox, oy) = app.img_origin();
+        let at = |app: &App, ix: i32, iy: i32| {
+            (
+                ox + (ix as f64 + 0.5) * app.zoom,
+                oy + (iy as f64 + 0.5) * app.zoom,
+            )
+        };
+        let (x0, y0) = at(&app, 20, 20);
+        app.ui.on_press(x0, y0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(x0, y0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(app.text_edit.is_some(), "click starts inline text edit");
+        // I-beam cursor over the canvas for the Text tool.
+        let top_kind = app
+            .ui
+            .cursor_rects
+            .iter()
+            .rev()
+            .find(|(r, _)| r.contains(x0, y0))
+            .map(|(_, k)| *k);
+        assert_eq!(top_kind, Some(CursorKind::Text));
+
+        app.on_key(KEY_A, false, false, false, "A");
+        app.on_key(KEY_Return, false, false, false, "");
+        app.on_key(KEY_B, false, false, false, "B");
+        assert_eq!(app.text_edit.as_ref().unwrap().text, "A\nB");
+        assert!(
+            !app.doc.can_undo(),
+            "uncommitted text is not in history yet"
+        );
+
+        // Clicking elsewhere commits the pending text as one undo step
+        // and starts a fresh empty edit there.
+        let (x1, y1) = at(&app, 70, 60);
+        app.ui.on_press(x1, y1);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(x1, y1);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        assert!(app.doc.can_undo(), "committed text is undoable");
+        let raster = &app.doc.active_layer().raster;
+        let red = raster
+            .px
+            .chunks_exact(4)
+            .filter(|p| p[0] == 255 && p[1] == 0 && p[2] == 0 && p[3] == 255)
+            .count();
+        assert!(red > 0, "typed glyphs committed in primary colour");
+        // Both lines present: content below the first line's band too.
+        let below_first = (24..80i32)
+            .any(|y| (20..60i32).any(|x| raster.get(x, y).map_or(false, |c| c != WHITE)));
+        assert!(below_first, "second text line rendered");
+        assert_eq!(app.text_edit.as_ref().unwrap().text, "");
+
+        // Switching tools commits an empty edit without extra history.
+        let hist = app.doc.history_len();
+        app.on_key(KEY_X, false, false, false, "X");
+        app.set_tool(Tool::Brush);
+        assert!(app.text_edit.is_none());
+        assert_eq!(app.doc.history_len(), hist + 1, "X committed as one step");
+        app.doc.undo();
+        let raster = &app.doc.active_layer().raster;
+        assert_eq!(
+            raster.get(70, 60),
+            Some(WHITE),
+            "undo removes the committed X glyph area"
+        );
+    }
+
+    #[test]
+    fn text_tool_escape_cancels_without_history() {
+        let mut app = test_app();
+        app.set_tool(Tool::Text);
+        let surf = cairo::ImageSurface::create(cairo::Format::ARgb32, 800, 600).unwrap();
+        let ctx = cairo::Context::new(&surf).unwrap();
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let (ox, oy) = app.img_origin();
+        let (x0, y0) = (ox + 20.5 * app.zoom, oy + 20.5 * app.zoom);
+        app.ui.on_press(x0, y0);
+        app.left_down = true;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        app.ui.on_release(x0, y0);
+        app.left_down = false;
+        app.draw_frame(&ctx, 800.0, 600.0);
+        let before = app.doc.active_layer().raster.px.to_vec();
+        app.on_key(KEY_A, false, false, false, "A");
+        app.on_key(KEY_BackSpace, false, false, false, "");
+        app.on_key(KEY_B, false, false, false, "B");
+        app.on_key(KEY_Escape, false, false, false, "");
+        assert!(app.text_edit.is_none());
+        assert!(!app.doc.can_undo());
+        assert_eq!(&app.doc.active_layer().raster.px[..], before.as_slice());
+    }
+
+    #[test]
     fn batched_press_motion_release_in_one_frame_paints_full_segment() {
         let mut app = test_app();
         app.set_tool(Tool::Brush);
@@ -6060,7 +6513,7 @@ mod tests {
         app.ensure_surfaces();
         let clear_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
-        app.mark_composite_dirty();
+        app.mark_region_dirty((0, 0, app.doc.w as i32, app.doc.h as i32));
         app.ensure_surfaces();
         let comp_ms = t.elapsed().as_secs_f64() * 1000.0;
         let t = std::time::Instant::now();
