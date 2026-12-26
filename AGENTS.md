@@ -13,12 +13,14 @@ no toolkit (no GTK/Qt/egui), same approach as sibling projects
 ## Workspace layout (strict backend/frontend split)
 
 ```
-crates/waygui/          SHARED widget toolkit (lib.rs = the ui.rs
-                        originally from hhd, evolved in waypad).
-                        Used by waypaint (workspace member), waypad
-                        and hhd-wayland via path deps
-                        (../../../waypaint/crates/waygui) — their
-                        src/ui.rs files are re-export shims.
+../waygui               SHARED widget toolkit repo (sibling checkout
+                        at ~/programming/waygui, github azlan/waygui;
+                        extracted from crates/waygui with history by
+                        subdirectory filter). Used by waypaint, waypad
+                        and hhd-wayland via path deps (../waygui) —
+                        waypad/hhd src/ui.rs are re-export shims. The
+                        sibling checkouts (waypaint/waypad/hhd/waygui
+                        side by side) are required to build any of them.
 crates/waypaint-core/   BACKEND, GUI-free: Raster (RGBA8 straight
                         alpha), Layer, Document (canvas size +
                         layer stack + snapshot history), ops:
