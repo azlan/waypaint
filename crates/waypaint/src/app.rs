@@ -5,7 +5,7 @@
 //! Paint.NET layout being cloned (minimal): menu bar + toolbar on
 //! top, Tools window left, canvas centre, Colors/Layers/History
 //! windows right, status bar bottom. One document (no image tabs),
-//! layers and unlimited-feeling history included, no effects/text.
+//! layers and unlimited-feeling history included, no effects.
 
 use std::fmt::Write as _;
 use std::path::PathBuf;
@@ -1452,9 +1452,9 @@ impl App {
                 ui.st.open_combo = None;
             }
             self.dialog_open_prev = dialog_open;
-            if dialog_open {
-                self.text_edit = None;
-            }
+            // A modal dialog does not discard a pending text edit:
+            // keys route to the dialog while it's open and the edit
+            // resumes afterwards (document replacement clears it).
             ui.block_open_combo();
             self.draw_canvas(&mut ui, canvas_rect);
             self.draw_status_bar(&mut ui, Rect::new(0.0, status_y, w, STATUS_H), title_h);
@@ -2016,6 +2016,7 @@ impl App {
         if idx >= self.doc.layers.len() || self.doc.layers[idx].visible == visible {
             return;
         }
+        self.commit_text_edit();
         self.doc.push_history("Toggle Layer Visibility");
         self.doc.layers[idx].visible = visible;
         let r = self.doc.layers[idx].canvas_rect();
@@ -2033,6 +2034,7 @@ impl App {
         if (new_op - old_op).abs() <= f64::EPSILON {
             return;
         }
+        self.commit_text_edit();
         if self.opacity_edit_layer != Some(active) {
             self.doc.push_history("Layer Opacity");
             self.opacity_edit_layer = Some(active);
@@ -2071,6 +2073,7 @@ impl App {
                 label,
                 enabled,
             ) {
+                self.commit_text_edit();
                 match i {
                     0 => {
                         self.doc.push_history("Add Layer");
@@ -2208,6 +2211,7 @@ impl App {
             }
             let click_rect = Rect::new(row.x, row.y, row.w - 56.0, (hit_bottom - row.y).max(0.0));
             if ui.pressed(&format!("layer-row-{idx}"), click_rect) {
+                self.commit_text_edit();
                 self.doc.active = idx;
                 self.mark_dirty();
             }
@@ -2321,6 +2325,7 @@ impl App {
             let _ = ui.ctx.restore();
         }
         if let Some((i, label)) = clicked {
+            self.commit_text_edit();
             self.doc.goto_history(i);
             self.history_seen = i as i32;
             self.selection = self
@@ -2617,25 +2622,36 @@ impl App {
                 Tool::Fill => {
                     if start_in_image {
                         let col = self.primary;
-                        let (lx, ly) = self.to_layer(six, siy);
-                        // Avoid pushing a no-op history entry and
-                        // recompositing the canvas when seed == fill.
-                        let unchanged = self
+                        // Current colour at the click in the active layer
+                        // (transparent outside its raster bounds).
+                        let (lx0, ly0) = self.to_layer(six, siy);
+                        let cur_px = self
                             .doc
                             .active_layer()
                             .raster
-                            .get(lx, ly)
-                            .map_or(true, |c| c == col);
-                        if !unchanged {
+                            .get(lx0, ly0)
+                            .unwrap_or(TRANSPARENT);
+                        // Avoid pushing a no-op history entry and
+                        // recompositing the canvas when seed == fill.
+                        if cur_px != col {
                             self.doc.push_history("Fill with Color");
+                            // Grow layer bounds like painting does, so a
+                            // click outside the raster still fills (the
+                            // grown area starts transparent).
+                            self.ensure_active_bounds(IRect::new(six, siy, 1, 1));
+                            let (lx, ly) = self.to_layer(six, siy);
                             let r = &mut self.doc.active_layer_mut().raster;
                             let changed = flood_fill(r, lx, ly, col, 0);
                             if !changed.is_empty() {
+                                // flood_fill bounds are layer-local; offset
+                                // them into canvas coords for the region
+                                // compositor.
+                                let layer = self.doc.active_layer();
                                 self.mark_region_dirty((
-                                    changed.x,
-                                    changed.y,
-                                    changed.right(),
-                                    changed.bottom(),
+                                    changed.x + layer.ox,
+                                    changed.y + layer.oy,
+                                    changed.right() + layer.ox,
+                                    changed.bottom() + layer.oy,
                                 ));
                                 self.status_msg = "Filled region".into();
                             }
@@ -2837,23 +2853,29 @@ impl App {
             return;
         }
         let cur = self.doc.active_layer().canvas_rect();
-        let (mut ux0, mut uy0) = (cur.x.min(need.x), cur.y.min(need.y));
-        let (mut ux1, mut uy1) = (
-            cur.right().max(need.right()),
-            cur.bottom().max(need.bottom()),
-        );
-        if ux0 > 0 {
-            ux0 = (ux0 - 128).max(0);
-        }
-        if uy0 > 0 {
-            uy0 = (uy0 - 128).max(0);
-        }
-        if ux1 < self.doc.w as i32 {
-            ux1 = (ux1 + 128).min(self.doc.w as i32);
-        }
-        if uy1 < self.doc.h as i32 {
-            uy1 = (uy1 + 128).min(self.doc.h as i32);
-        }
+        // Pad only the sides `need` actually extends beyond the current
+        // rect; padding the union unconditionally ratcheted small offset
+        // layers +128px on every interior stroke event.
+        let ux0 = if need.x < cur.x {
+            (need.x - 128).max(0)
+        } else {
+            cur.x
+        };
+        let uy0 = if need.y < cur.y {
+            (need.y - 128).max(0)
+        } else {
+            cur.y
+        };
+        let ux1 = if need.right() > cur.right() {
+            (need.right() + 128).min(self.doc.w as i32)
+        } else {
+            cur.right()
+        };
+        let uy1 = if need.bottom() > cur.bottom() {
+            (need.bottom() + 128).min(self.doc.h as i32)
+        } else {
+            cur.bottom()
+        };
         if ux0 == cur.x && uy0 == cur.y && ux1 == cur.right() && uy1 == cur.bottom() {
             return;
         }
@@ -3008,6 +3030,9 @@ impl App {
         };
         let normalized = s.replace("\r\n", "\n").replace('\r', "\n");
         for ch in normalized.chars() {
+            if edit.text.len() > 100_000 {
+                break;
+            }
             match ch {
                 '\t' => edit.text.push_str("    "),
                 '\n' => edit.text.push('\n'),
@@ -3030,10 +3055,13 @@ impl App {
         }
         match render_text_raster(&edit.text, self.text_size, self.primary) {
             Some((mask, true)) => {
-                let region = IRect::new(edit.start.0, edit.start.1, mask.w, mask.h);
+                // render_text_raster pads glyphs by (2, 2); offset the
+                // paste back so committed text aligns with the preview.
+                let origin = (edit.start.0 - 2, edit.start.1 - 2);
+                let region = IRect::new(origin.0, origin.1, mask.w, mask.h);
                 self.doc.push_history("Text");
                 self.ensure_active_bounds(region);
-                let (lx, ly) = self.to_layer(edit.start.0, edit.start.1);
+                let (lx, ly) = self.to_layer(origin.0, origin.1);
                 self.doc.active_layer_mut().raster.paste_over(&mask, lx, ly);
                 self.mark_region_dirty((region.x, region.y, region.right(), region.bottom()));
                 self.mark_dirty();
@@ -3910,9 +3938,9 @@ impl App {
                     "for Wayland (Rust + Cairo, no toolkit).",
                     "",
                     "Tools: Select, Brush, Pencil, Eraser, Fill,",
-                    "Picker, Line, Rectangle, Ellipse, Zoom.",
-                    "Crop: select, then Image > Crop to Selection.",
-                    "Pasting a bigger image grows the canvas.",
+                    "Picker, Line, Rectangle, Ellipse, Text, Zoom,",
+                    "Move Layer. Crop: select, then Image > Crop.",
+                    "Paste: centred new layer (asks before enlarging).",
                 ];
                 for (i, line) in lines.iter().enumerate() {
                     ui.text(
@@ -4578,6 +4606,18 @@ impl App {
                             self.set_clipboard_text(&qh, text);
                         }
                     }
+                    KEY_n | KEY_N => {
+                        self.commit_text_edit();
+                        self.do_action(Action::New);
+                    }
+                    KEY_o | KEY_O => {
+                        self.commit_text_edit();
+                        self.do_action(Action::Open);
+                    }
+                    KEY_q | KEY_Q => {
+                        self.commit_text_edit();
+                        self.request_exit();
+                    }
                     KEY_v | KEY_V => {
                         if let Some(conn) = self.conn_stored.clone() {
                             let text = self.clipboard_text(&conn);
@@ -4855,6 +4895,9 @@ fn render_text_raster(text: &str, size: u32, color: Color) -> Option<(Raster, bo
     let (tw, th, line_h, ascent) = measure_text_block(text, size as f64);
     let w = ((tw.ceil() as i32) + 4).clamp(1, 16_384) as u32;
     let h = ((th.ceil() as i32) + 4).clamp(1, 16_384) as u32;
+    if (w as u64) * (h as u64) > 64_000_000 {
+        return None;
+    }
     let mut surf = cairo::ImageSurface::create(cairo::Format::ARgb32, w as i32, h as i32).ok()?;
     {
         let ctx = cairo::Context::new(&surf).ok()?;
@@ -6274,6 +6317,66 @@ mod tests {
         assert!(app.text_edit.is_none());
         assert!(!app.doc.can_undo());
         assert_eq!(&app.doc.active_layer().raster.px[..], before.as_slice());
+    }
+
+    #[test]
+    fn fill_on_offset_layer_paints_and_matches_full_rebuild() {
+        let mut app = test_app();
+        app.doc = Document::new(40, 30, None);
+        let mut top = waypaint_core::Layer::new("Top", 18, 12);
+        top.raster = Raster::transparent(18, 12);
+        top.ox = 10;
+        top.oy = 7;
+        app.doc.layers.push(top);
+        app.doc.active = 1;
+        app.set_tool(Tool::Fill);
+        app.primary = [255, 0, 0, 255];
+        let mut st = UiState::new();
+        // Canvas image point (15, 10) is inside the offset top layer.
+        press(&mut app, &mut st, 115.0, 10.0);
+        assert_eq!(
+            app.doc.composite().get(15, 10),
+            Some([255, 0, 0, 255]),
+            "fill painted the offset layer"
+        );
+        let surf = app.composite_surface.as_mut().unwrap();
+        let region: Vec<u8> = {
+            let data = surf.data().unwrap();
+            data.to_vec()
+        };
+        app.surfaces_dirty = true;
+        app.ensure_surfaces();
+        let surf = app.composite_surface.as_mut().unwrap();
+        let full: Vec<u8> = {
+            let data = surf.data().unwrap();
+            data.to_vec()
+        };
+        assert_eq!(region, full, "fill region update must match full rebuild");
+    }
+
+    #[test]
+    fn ensure_active_bounds_does_not_ratchet_on_interior_needs() {
+        let mut app = test_app();
+        app.doc = Document::new(100, 80, Some(WHITE));
+        let mut l = waypaint_core::Layer::new("Small", 20, 15);
+        l.raster = Raster::transparent(20, 15);
+        l.ox = 30;
+        l.oy = 25;
+        app.doc.layers.push(l);
+        app.doc.active = 1;
+        for _ in 0..5 {
+            app.ensure_active_bounds(IRect::new(35, 30, 5, 5));
+        }
+        assert_eq!(
+            app.doc.active_layer().canvas_rect(),
+            IRect::new(30, 25, 20, 15),
+            "interior needs must not grow the layer"
+        );
+        // A need past the right edge grows (with padding) exactly once.
+        app.ensure_active_bounds(IRect::new(55, 30, 5, 5));
+        let grown = app.doc.active_layer().canvas_rect();
+        app.ensure_active_bounds(IRect::new(55, 30, 5, 5));
+        assert_eq!(app.doc.active_layer().canvas_rect(), grown);
     }
 
     #[test]

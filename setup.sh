@@ -13,6 +13,15 @@ DATA_DIR="${XDG_DATA_HOME:-$PREFIX/share}"
 ICON_DIR="$DATA_DIR/icons/hicolor/scalable/apps"
 APP_DIR="$DATA_DIR/applications"
 
+# waygui is a sibling repo (path dependency): check out github.com/azlan/waygui
+# next to this repo (~/programming/waygui) or the build cannot resolve it.
+if [ ! -f ../waygui/Cargo.toml ]; then
+    echo "error: ../waygui/Cargo.toml not found" >&2
+    echo "  clone it next to this repo first:" >&2
+    echo "    git clone git@github.com:azlan/waygui.git ../waygui" >&2
+    exit 1
+fi
+
 echo "==> building release"
 cargo build --release -p waypaint
 

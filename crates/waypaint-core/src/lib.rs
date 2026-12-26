@@ -3,10 +3,12 @@
 //! frontend in `crates/waypaint` paints these pixels with Cairo).
 //!
 //! Paint.NET model, minimal edition: a document is a canvas size
-//! plus a stack of same-sized layers; edits snapshot onto an undo
-//! stack (the History window); pasting a bigger image grows the
-//! canvas to fit it; Crop to Selection shrinks the canvas to the
-//! selection. Image pixels are straight-alpha RGBA8.
+//! plus a stack of layers (not necessarily canvas-sized; each has
+//! an `ox`/`oy` offset and overflow pixels are retained); edits
+//! snapshot onto an undo stack (the History window); pasting a
+//! bigger image prompts to fit the canvas exactly to it or paste
+//! clipped; Crop to Selection shrinks the canvas to the selection.
+//! Image pixels are straight-alpha RGBA8.
 
 use std::collections::HashSet;
 use std::ops::{Deref, DerefMut};
@@ -938,46 +940,73 @@ impl Document {
         let bi = ai - 1;
         if self.layers[ai].visible {
             let (brect, trect) = (self.layers[bi].canvas_rect(), self.layers[ai].canvas_rect());
-            // Bake the lower layer's opacity into its pixels first: the
-            // merged layer must represent the combined appearance, not
-            // have the lower opacity re-applied to merged-in top pixels
-            // (which dimmed opaque top content after merging). By
-            // source-over associativity over(below*bop, top*topop)
-            // composited at opacity 1 matches the pre-merge stack.
-            {
-                let below = &mut self.layers[bi];
-                if below.opacity < 1.0 {
-                    scale_alpha(&mut below.raster, below.opacity);
+            if self.layers[bi].visible {
+                // Bake the lower layer's opacity into its pixels first: the
+                // merged layer must represent the combined appearance, not
+                // have the lower opacity re-applied to merged-in top pixels
+                // (which dimmed opaque top content after merging). By
+                // source-over associativity over(below*bop, top*topop)
+                // composited at opacity 1 matches the pre-merge stack.
+                {
+                    let below = &mut self.layers[bi];
+                    if below.opacity < 1.0 {
+                        scale_alpha(&mut below.raster, below.opacity);
+                    }
+                    below.opacity = 1.0;
                 }
-                below.opacity = 1.0;
-            }
-            let fits_inside = trect.x >= brect.x
-                && trect.y >= brect.y
-                && trect.right() <= brect.right()
-                && trect.bottom() <= brect.bottom();
-            if fits_inside {
-                // Contained top layer (e.g. a small pasted image merged
-                // into a 4K background): blend in place, zero new alloc.
-                let (left, right) = self.layers.split_at_mut(ai);
-                let below = &mut left[bi];
-                let top = &right[0];
-                below.raster.paste_over_alpha(
-                    &top.raster,
-                    top.ox - below.ox,
-                    top.oy - below.oy,
-                    Some(top.opacity),
-                );
+                let fits_inside = trect.x >= brect.x
+                    && trect.y >= brect.y
+                    && trect.right() <= brect.right()
+                    && trect.bottom() <= brect.bottom();
+                if fits_inside {
+                    // Contained top layer (e.g. a small pasted image merged
+                    // into a 4K background): blend in place, zero new alloc.
+                    let (left, right) = self.layers.split_at_mut(ai);
+                    let below = &mut left[bi];
+                    let top = &right[0];
+                    below.raster.paste_over_alpha(
+                        &top.raster,
+                        top.ox - below.ox,
+                        top.oy - below.oy,
+                        Some(top.opacity),
+                    );
+                } else {
+                    let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
+                    let (ux1, uy1) = (
+                        brect.right().max(trect.right()),
+                        brect.bottom().max(trect.bottom()),
+                    );
+                    let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
+                    {
+                        let below = &self.layers[bi];
+                        grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
+                    }
+                    {
+                        let top = &self.layers[ai];
+                        grown.paste_over_alpha(
+                            &top.raster,
+                            top.ox - ux0,
+                            top.oy - uy0,
+                            Some(top.opacity),
+                        );
+                    }
+                    let below = &mut self.layers[bi];
+                    below.raster = grown;
+                    below.ox = ux0;
+                    below.oy = uy0;
+                }
             } else {
+                // Hidden lower layer contributes nothing visible: the
+                // merged content is the top layer alone (pre-scaled by
+                // its opacity) and the merged layer becomes visible.
+                // (Blending the hidden pixels in, or keeping the merged
+                // layer hidden, would make visible top content vanish.)
                 let (ux0, uy0) = (brect.x.min(trect.x), brect.y.min(trect.y));
                 let (ux1, uy1) = (
                     brect.right().max(trect.right()),
                     brect.bottom().max(trect.bottom()),
                 );
                 let mut grown = Raster::transparent((ux1 - ux0) as u32, (uy1 - uy0) as u32);
-                {
-                    let below = &self.layers[bi];
-                    grown.paste_over(&below.raster, below.ox - ux0, below.oy - uy0);
-                }
                 {
                     let top = &self.layers[ai];
                     grown.paste_over_alpha(
@@ -991,6 +1020,8 @@ impl Document {
                 below.raster = grown;
                 below.ox = ux0;
                 below.oy = uy0;
+                below.opacity = 1.0;
+                below.visible = true;
             }
         }
         self.layers.remove(ai);
@@ -2502,6 +2533,46 @@ mod tests {
         assert_eq!((tx2, ty2), (3, 3));
         assert_eq!((t2.w, t2.h), (4, 4));
         assert_eq!(t2.get(1, 1), Some([0, 0, 0, 20]));
+    }
+
+    #[test]
+    fn merge_down_preserves_composite_for_visibility_combinations() {
+        for bvis in [true, false] {
+            for tvis in [true, false] {
+                for inside in [true, false] {
+                    let mut doc = Document::new(12, 10, None);
+                    {
+                        let b = &mut doc.layers[0];
+                        b.raster = Raster::new(12, 10, [30, 90, 180, 255]);
+                        b.opacity = 0.5;
+                        b.visible = bvis;
+                    }
+                    let mut l = Layer::new("Top", 5, 4);
+                    l.raster = Raster::new(5, 4, [220, 40, 20, 255]);
+                    l.opacity = 0.6;
+                    l.visible = tvis;
+                    if inside {
+                        l.ox = 3;
+                        l.oy = 2;
+                    } else {
+                        l.ox = 9;
+                        l.oy = 7;
+                    }
+                    doc.layers.push(l);
+                    doc.active = 1;
+                    let before = doc.composite();
+                    doc.merge_down();
+                    assert_eq!(doc.layers.len(), 1);
+                    let after = doc.composite();
+                    assert_close_raster(
+                        &before,
+                        &after,
+                        1,
+                        &format!("merge vis below={bvis} top={tvis} inside={inside}"),
+                    );
+                }
+            }
+        }
     }
 
     fn blend_over_float_ref(dst: Color, src: Color) -> Color {

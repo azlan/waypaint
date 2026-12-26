@@ -9,7 +9,10 @@ layers, undo anything, and save your result.
 ## Getting started
 
 Run `./setup.sh` once after downloading Waypaint. It installs the
-`waypaint` command and a menu entry. Then launch Waypaint from your
+`waypaint` command and a menu entry. Waypaint expects its shared
+widget library beside it: clone
+`https://github.com/azlan/waygui` into the same folder first (so
+`waypaint` and `waygui` sit side by side). Then launch Waypaint from your
 application menu, or from a terminal:
 
 ```sh

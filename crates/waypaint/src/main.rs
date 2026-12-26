@@ -768,6 +768,9 @@ impl App {
 
     pub fn set_clipboard_image(&mut self, qh: &QueueHandle<Self>, png: Vec<u8>) {
         self.clipboard_png = png;
+        // The new owned source publishes an image only: cached text
+        // must not come back as a stale text paste.
+        self.clipboard_text.clear();
         self.own_clipboard = true;
         let (Some(mgr), Some(dev)) = (self.data_manager.as_ref(), self.data_device.as_ref()) else {
             return;
@@ -941,7 +944,12 @@ impl App {
                         eof = true;
                         break;
                     }
-                    Ok(n) => out.extend_from_slice(&buf[..n]),
+                    Ok(n) => {
+                        out.extend_from_slice(&buf[..n]);
+                        if out.len() > 512 * 1024 * 1024 {
+                            break;
+                        }
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => break,
                 }
@@ -1583,8 +1591,10 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for App {
                         let global = ctrl
                             && state.dialog.is_none()
                             && state.ui.open_menu.is_none()
-                            && (matches!(raw, KEY_s | KEY_o | KEY_n | KEY_q)
-                                || ((raw == KEY_c || raw == KEY_C) && state.selection.is_some())
+                            && (matches!(
+                                raw,
+                                KEY_s | KEY_S | KEY_o | KEY_O | KEY_n | KEY_N | KEY_q | KEY_Q
+                            ) || ((raw == KEY_c || raw == KEY_C) && state.selection.is_some())
                                 || ((raw == KEY_v || raw == KEY_V) && image_offer));
                         if global {
                             state.on_key(raw, ctrl, shift, alt, &utf8);
