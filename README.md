@@ -1,96 +1,71 @@
 # Waypaint
 
-A very minimal [Paint.NET](https://paint.net)-style raster image
-editor for Wayland, written in Rust with raw Wayland protocol +
-Cairo painting (no toolkit), modelled on the sibling projects
-**waypad** (text editor) and **hhd** (hex editor). It is *not*
-affiliated with Paint.NET; it just borrows the workflow: menu bar
-+ toolbar, Tools window, central canvas, Colors/Layers/History
-windows, status bar.
+![Waypaint screenshot](screenshot.png)
 
-## Features (minimal by design)
+Waypaint is a simple image editor for everyday drawing and photo
+touch-ups: open a picture, draw on it, add text and shapes, stack up
+layers, undo anything, and save your result.
 
-- Tools: Select, Brush, Pencil, Eraser, Fill, Picker, Line,
-  Rectangle, Ellipse, Zoom. Brush size field, shape fill modes
-  (Outline / Filled / Outline + Fill), primary/secondary colours
-  (`X` swaps, hex + RGBA fields, HSV picker dialog (Pick button),
-  32-colour palette; right-click a
-  palette cell for the secondary colour).
-- **Crop to Selection** (`Image > Crop to Selection` or
-  `Ctrl+Shift+X`): shrinks the canvas to the selection rect.
-  `Del` clears the selection to transparency.
-- **Paste (Photoshop-style)**: `Ctrl+V` pastes a trimmed, centred
-  new layer with full alpha; an oversized paste prompts to
-  expand the canvas or paste clipped (overflow stays on the
-  layer). `Ctrl+C` copies the selection or the image.
-- Layers: add/duplicate/delete/merge-down, visibility, opacity.
-- History window: every edit is listed; click an entry to step
-  there, or `Ctrl+Z` / `Ctrl+Y`.
-- File formats via the `image` crate: PNG, JPEG, BMP, GIF
-  (open/save, clipboard image/png for copy/paste, drag & drop a
-  file to open it).
-- Canvas ops: Resize Canvas (no resampling), Flip H/V, Rotate 90°,
-  Zoom (fit/100%/in/out, `Ctrl`+wheel, middle-drag pan).
+## Getting started
 
-## Layout
-
-```
-Cargo.toml                  workspace (waygui, waypaint-core, waypaint)
-crates/waygui/              SHARED immediate-mode widget toolkit (Cairo)
-crates/waypaint-core/       backend: Raster/Layer/Document, crop,
-                            paste-expand, flood fill, shapes, history,
-                            PNG/JPEG/BMP/GIF IO. No GUI deps.
-crates/waypaint/            frontend: main.rs Wayland plumbing,
-                            app.rs tools/canvas/panels/dialogs
-packaging/waypaint.desktop  desktop entry
-```
-
-### Shared GUI crate (`waygui`)
-
-`crates/waygui` is the widget toolkit originally written for
-hhd-wayland and evolved in waypad (buttons, text fields, combos,
-check boxes, menu bar with submenus + keyboard nav, dialogs,
-splitters, scroll regions; Breeze palettes; modal press gating;
-scaled-font cache). All three programs now depend on this one
-crate by path (`../../../waypaint/crates/waygui`) instead of
-vendored `ui.rs` copies:
-
-- waypaint: workspace member `waygui`.
-- waypad: `crates/waypad/Cargo.toml` gained the path dependency;
-  `crates/waypad/src/ui.rs` is now a re-export shim.
-- hhd: `crates/hhd-wayland/Cargo.toml` gained the path dependency;
-  `crates/hhd-wayland/src/ui.rs` is now a re-export shim (hhd gets
-  the waypad superset; it never sets `modal`, so behaviour is
-  unchanged).
-
-Caveat: the path dependency means waypad/hhd checkouts must sit
-next to a waypaint checkout (same parent directory) to build.
-
-## Build / test / run
+Run `./setup.sh` once after downloading Waypaint. It installs the
+`waypaint` command and a menu entry. Then launch Waypaint from your
+application menu, or from a terminal:
 
 ```sh
-cargo build --release -p waypaint   # needs wayland-client, cairo,
-                                    # xkbcommon, freetype at runtime
-cargo test  -p waypaint-core -p waygui -p waypaint
-cargo run   -p waypaint -- photo.png
-# Randomized GUI soak (inside the Fedora VM, headless sway):
-#   scp target/release/waypaint scripts/gui-soak.py fedora-vm:~/tmp/wp-test/
-#   ssh fedora-vm "WP_BIN=~/tmp/wp-test/waypaint python3 ~/tmp/wp-test/gui-soak.py 250"
+waypaint            # start with a blank canvas
+waypaint photo.png  # open an image right away
 ```
 
-System deps (Fedora): `wayland-devel cairo-devel libxkbcommon-devel
-freetype-devel pkgconf-pkg-config gcc`.
+You can also drag an image file onto the Waypaint window to open it.
 
-## Keys
+## What you can do
 
-`Ctrl+N/O/S/Shift+S/Q` new/open/save/save-as/quit,
-`Ctrl+Z/Y` undo/redo, `Ctrl+C/V` copy/paste image,
-`Ctrl+Shift+X` crop to selection, `Ctrl+A` select all,
-`Ctrl+ + - 0 Shift+F` zoom, `Esc` clear selection,
-`[`/`]` brush size, `X` swap colours,
-`M B P E G I L R U Z` tools (Select, Brush, Pencil, Eraser, Fill,
-Picker, Line, Rectangle, Ellipse, Zoom), middle-drag pan.
+- **Draw and paint** with the Brush, Pencil and Eraser. The status
+  bar always shows a hint for the selected tool.
+- **Add text**: choose the Text tool, click or drag on the canvas,
+  and type. Press **Enter** for a new line, click away (or pick
+  another tool) to finish, and **Esc** to cancel. Text uses the
+  primary colour and the Font size shown in the toolbar.
+- **Shapes and fills**: draw lines, rectangles and ellipses with
+  outline only, filled, or both; click the Fill tool to flood-fill
+  an area with the primary colour, or the Picker (Shift-click for
+  the secondary colour) to sample any colour on the canvas.
+- **Colours**: use the palette swatches, type a hex value or RGBA
+  numbers, press **X** to swap primary/secondary, or open the
+  colour wheel with the Pick button.
+- **Layers**: add, duplicate, delete and merge layers down. Show or
+  hide a layer with its Vis checkbox and fade it with the Opacity
+  field. The Move Layer tool drags the active layer's pixels.
+- **History**: every edit appears in the History panel. Click any
+  entry to jump back or forward to that state.
+- **Selection**: drag with the Select tool, then crop to it, clear
+  it to transparency, or copy it. Pasting (Ctrl+V) drops a centred
+  new layer; if the pasted image is bigger than the canvas, you'll
+  be asked whether to enlarge the canvas to fit it exactly.
+- **Image operations**: resize the canvas (your drawing is kept,
+  never resampled), flip horizontally/vertically, or rotate 90°.
+- **Files**: open and save PNG, JPEG, BMP and GIF images. Copy and
+  paste images through the clipboard (Ctrl+C / Ctrl+V).
+
+## Everyday shortcuts
+
+| Key | Action |
+|---|---|
+| Ctrl+N / Ctrl+O | New image / Open |
+| Ctrl+S / Ctrl+Shift+S | Save / Save As |
+| Ctrl+Q | Quit |
+| Ctrl+Z / Ctrl+Y | Undo / Redo |
+| Ctrl+C / Ctrl+V | Copy / Paste image |
+| Ctrl+A | Select whole canvas |
+| Ctrl+Shift+X | Crop to selection |
+| Del | Clear selection to transparency |
+| [ and ] | Smaller / larger brush |
+| X | Swap primary and secondary colours |
+| Ctrl + wheel | Zoom (Ctrl+0 = 100%, Ctrl+Shift+F = fit) |
+| Middle-drag or wheel | Pan around the canvas |
+| M/V, B, P, E, G, I, L, R, U, Z, T | Select, Brush, Pencil, Eraser, Fill, Picker, Line, Rectangle, Ellipse, Zoom, Move Layer |
 
 ## Licence
 
-MIT.
+MIT
